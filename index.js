@@ -77,13 +77,20 @@ export function editsOf(name, input) {
     case "edit":
       return [["Edit", { file_path: given.path, new_string: given.newString }]];
     case "patch": {
+      // As OpenCode reads a patch (packages/util/src/patch.ts): a header on its line trimmed, but within an
+      // update's lines only at the line's start; an update's `*** Move to:` only on the line after its header.
       const edits = [];
       let file = null;
+      let hunk = "";
+      let movable = false;
       for (const line of String(given.patchText ?? "").split(/\r?\n/)) {
-        const header = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(line.trim());
-        const move = /^\*\*\* Move to: (.+)$/.exec(line.trimEnd());
+        const header = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(hunk === "Update" ? line.trimEnd() : line.trim());
+        const move = movable && /^\*\*\* Move to: (.+)$/.exec(line.trimEnd());
+        movable = false;
         if (header) {
-          file = header[1] === "Delete" ? null : { file_path: header[2].trim(), new_string: "" };
+          hunk = header[1];
+          movable = hunk === "Update";
+          file = hunk === "Delete" ? null : { file_path: header[2].trim(), new_string: "" };
           if (file) edits.push(["Edit", file]);
         } else if (file && move) {
           file.file_path = move[1].trim();

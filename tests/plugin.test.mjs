@@ -413,6 +413,8 @@ describe("pieces", () => {
       "*** Move to: v.py",
       "@@ def kept():",
       " kept = 1",
+      " *** Update File: ghost.py",
+      " *** Move to: ghost.py",
       "-gone = 1",
       "+added = 1",
       "*** Delete File: d.py",
