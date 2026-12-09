@@ -379,7 +379,7 @@ describe("signed out", () => {
     assert.equal(request.system.length, 1);
     assert.ok(request.system[0].text.startsWith(LINES_START));
     assert.match(request.system[0].text, /Automatic recall and saving are off/);
-    assert.match(request.system[0].text, /run opencode sign-in/);
+    assert.match(request.system[0].text, /\/alexein-sign-in/);
     assert.deepEqual(api.requests, []);
   });
 
@@ -446,12 +446,10 @@ describe("pieces", () => {
     assert.equal(reasonOf('{"additionalContext":"x"}'), "");
   });
 
-  it("carries the hooks script with an OpenCode host", () => {
-    assert.match(fs.readFileSync(SCRIPT, "utf8"), /host\("opencode", "OpenCode", \{ client: "opencode",/);
-  });
-
-  it("carries the hooks script that searches before a file's first edit in OpenCode", async () => {
+  it("carries the hooks script with an OpenCode host, its commands and the search before an edit", async () => {
     const { HOSTS } = await import(SCRIPT);
+    assert.equal(HOSTS[HOST].client, "opencode");
+    assert.equal(HOSTS[HOST].commands, "/alexein-");
     assert.equal(HOSTS[HOST].editContext, "pre");
   });
 });
