@@ -47,15 +47,12 @@ export function asClaudeTool(name, input) {
   const given = input && typeof input === "object" ? input : {};
   switch (String(name).toLowerCase()) {
     case "write":
-      return ["Write", { file_path: given.path ?? given.filePath }];
+      return ["Write", { file_path: given.path }];
     case "edit":
-    case "multiedit":
-      return ["Edit", { file_path: given.path ?? given.filePath }];
+      return ["Edit", { file_path: given.path }];
     case "patch":
-    case "apply_patch":
-      return ["apply_patch", { input: given.patchText ?? given.patch ?? "" }];
+      return ["apply_patch", { input: given.patchText ?? "" }];
     case "shell":
-    case "bash":
       return ["Bash", { command: given.command }];
     default:
       return [String(name), given];
