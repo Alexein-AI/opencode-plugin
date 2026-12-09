@@ -27,7 +27,7 @@ afterEach(async () => {
   cleanup = null;
   if (api) await api.close();
   api = null;
-  world?.done();
+  world?.remove();
 });
 
 describe("what it adds", () => {
@@ -127,7 +127,7 @@ describe("a session", () => {
     assert.match(search.headers["user-agent"], /^alexein-opencode\//);
   });
 
-  it("records the exchange, with the files and commands, and sends five at a time", async () => {
+  it("saves the exchange, with the files and commands, and sends five at a time", async () => {
     for (let n = 0; n < 5; n++) {
       await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: `short ${n}` } });
       await oc.hooks["tool.execute.after"]({
@@ -163,7 +163,7 @@ describe("a session", () => {
     assert.deepEqual(add.body.items[1].author, { name: "OpenCode" });
   });
 
-  it("waits for a turn's background work before it records the turn", async () => {
+  it("waits for a turn's background work before it saves the turn", async () => {
     await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: "short" } });
     await oc.emit({ type: "session.text.ended", data: { sessionID: "s1", text: "Started it." } });
     await oc.hooks["session.experimental.idle"]({
@@ -205,7 +205,7 @@ describe("the check before asking", () => {
     await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
     assert.equal(oc.synthetic.length, 1);
     assert.match(oc.synthetic[0].text, /The billing invoices use MySQL\./);
-    // The agent looks, answers, and the turn is recorded once, with no second check.
+    // The agent looks, answers, and the turn is saved once, with no second check.
     await oc.emit({ type: "session.text.ended", data: { sessionID: "s1", text: "MySQL, as you decided." } });
     await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
     assert.equal(oc.synthetic.length, 1);
@@ -234,7 +234,7 @@ describe("signed out", () => {
   });
 
   it("offers the sign-in as the memory tools' one tool", async () => {
-    const child = spawn("node", [SCRIPT, "run", HOST, "mcp"], { env: world.env, stdio: ["pipe", "pipe", "ignore"] });
+    const child = spawn("node", [SCRIPT, "run", HOST, "mcp"], { env: world.env });
     let out = "";
     child.stdout.on("data", (chunk) => (out += chunk));
     const send = (m) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
