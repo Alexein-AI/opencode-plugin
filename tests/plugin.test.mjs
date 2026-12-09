@@ -1,0 +1,273 @@
+// The plugin as OpenCode 2 loads it: what it registers, and a session's hooks run in turn, with the
+// hooks script running for real against a stand-in API on 127.0.0.1.
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import { afterEach, beforeEach, describe, it } from "node:test";
+
+import plugin, { asClaudeTool, contextOf, HOST, reasonOf, SCRIPT, SERVER, setup, skillInfo } from "../index.js";
+import { fakeApi, fakeContext, KEY, PROFILE, scratch, SEARCH, until } from "./helpers.mjs";
+
+const QUESTION = "How did we set up the billing invoices again?";
+const LINES_START = "Alexein is connected over MCP. It is this person's own memory";
+
+let api;
+let world;
+let oc;
+let cleanup;
+
+async function load(options = {}) {
+  oc = fakeContext("/work/billing", options);
+  cleanup = await setup(oc.ctx, { env: world.env });
+}
+
+afterEach(async () => {
+  if (cleanup) await cleanup();
+  cleanup = null;
+  if (api) await api.close();
+  api = null;
+  world?.done();
+});
+
+describe("what it adds", () => {
+  beforeEach(async () => {
+    api = await fakeApi();
+    world = scratch(api);
+    await load();
+  });
+
+  it("is an OpenCode 2 server plugin", () => {
+    assert.equal(plugin.id, "alexein");
+    assert.equal(typeof plugin.setup, "function");
+    const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    assert.equal(pkg.name, "@alexein/opencode");
+    assert.equal(pkg.exports["."], "./index.js");
+    for (const file of pkg.files) assert.ok(fs.existsSync(new URL(`../${file}`, import.meta.url)), file);
+  });
+
+  it("adds the memory tools as the hooks script's own server, on the same sign-in", () => {
+    assert.deepEqual(oc.mcp.get(SERVER), {
+      type: "local",
+      command: ["node", SCRIPT, "run", HOST, "mcp"],
+      codemode: false,
+      timeout: { startup: 20000 },
+    });
+  });
+
+  it("adds the memory skill", () => {
+    const skill = oc.skills.get("alexein-memory");
+    assert.equal(skill.name, "alexein-memory");
+    assert.match(skill.description, /^How to use Alexein, this person's long-term memory/);
+    assert.ok(skill.content.startsWith("Alexein is this person's own memory"));
+    assert.ok(!skill.content.includes("name: alexein-memory")); // the body, without its frontmatter
+    assert.deepEqual(skillInfo(), skill);
+  });
+
+  it("adds the commands, which answer without a model call", async () => {
+    assert.deepEqual(
+      oc.commands.map((c) => c.name),
+      ["alexein-sign-in", "alexein-status", "alexein-pause", "alexein-resume"],
+    );
+    await oc.commands.find((c) => c.name === "alexein-status").execute({ sessionID: "s1" });
+    assert.equal(oc.synthetic.length, 1);
+    assert.match(oc.synthetic[0].text, /Alexein for OpenCode/);
+    assert.equal(oc.synthetic[0].resume, false);
+  });
+
+  it("registers its hooks, and disposes of them when unloaded", async () => {
+    assert.deepEqual(Object.keys(oc.hooks).sort(), [
+      "session.compaction",
+      "session.context",
+      "session.experimental.idle",
+      "session.prompt",
+      "tool.execute.after",
+    ]);
+    await cleanup();
+    cleanup = null;
+    assert.equal(oc.disposed.length, 8);
+  });
+});
+
+describe("an Alexein server of the person's own", () => {
+  it("is left as it is, and no second one is added", async () => {
+    api = await fakeApi();
+    world = scratch(api);
+    const own = { type: "remote", url: "https://api.alexein.ai/v1/mcp" };
+    await load({ servers: { alexein: own } });
+    assert.deepEqual([...oc.mcp.keys()], ["alexein"]);
+    assert.deepEqual(oc.mcp.get("alexein"), own);
+  });
+});
+
+describe("a session", () => {
+  beforeEach(async () => {
+    api = await fakeApi();
+    world = scratch(api);
+    await load();
+  });
+
+  /** The system parts the next model request would carry. */
+  const system = () => {
+    const request = { sessionID: "s1", system: [], messages: [], options: {} };
+    oc.hooks["session.context"](request);
+    return request.system.map((part) => part.text);
+  };
+
+  it("starts with the lines and the profile, and the first prompt's recall, in the system prompt", async () => {
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+    const [start, recall] = system();
+    assert.ok(start.startsWith(LINES_START));
+    assert.ok(start.includes(PROFILE.text.split("\n")[1]));
+    assert.match(recall, /Prefers tabs over spaces\./);
+    const search = api.requests.find((r) => r.route === "POST /v2/memory/search");
+    assert.equal(search.body.query, QUESTION);
+    assert.equal(search.headers.authorization, `Bearer ${KEY}`);
+    assert.equal(search.headers["x-alexein-user"], "me");
+    assert.match(search.headers["user-agent"], /^alexein-opencode\//);
+  });
+
+  it("records the exchange, with the files and commands, and sends five at a time", async () => {
+    for (let n = 0; n < 5; n++) {
+      await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: `short ${n}` } });
+      await oc.hooks["tool.execute.after"]({
+        sessionID: "s1",
+        tool: "write",
+        input: { path: "/work/billing/invoices.py" },
+        status: "completed",
+        result: {},
+      });
+      await oc.hooks["tool.execute.after"]({
+        sessionID: "s1",
+        tool: "shell",
+        input: { command: "pytest -q" },
+        status: "error",
+        error: { message: "1 failed" },
+      });
+      await oc.emit({ type: "session.text.ended", data: { sessionID: "s1", text: `Reply ${n}.` } });
+      if (n === 0) {
+        await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
+        const exchange = world.state("s1").exchanges[0];
+        assert.equal(exchange.user, "short 0");
+        assert.equal(exchange.assistant, "Reply 0.");
+        assert.equal(exchange.work, "Files changed: invoices.py. Commands run: `pytest -q` (failed).");
+        continue;
+      }
+      await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
+    }
+    assert.ok(await until(() => api.routes().includes("POST /v2/memory/add")), "the batch was sent");
+    const add = api.requests.find((r) => r.route === "POST /v2/memory/add");
+    assert.equal(add.body.items.length, 10);
+    assert.equal(add.body.items[0].session, "opencode-s1");
+    assert.deepEqual(add.body.items[0].metadata, { app: "opencode", project: "billing" });
+    assert.deepEqual(add.body.items[1].author, { name: "OpenCode" });
+  });
+
+  it("waits for a turn's background work before it records the turn", async () => {
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: "short" } });
+    await oc.emit({ type: "session.text.ended", data: { sessionID: "s1", text: "Started it." } });
+    await oc.hooks["session.experimental.idle"]({
+      sessionID: "s1",
+      background: [{ kind: "shell", sessionID: "s1", shellID: "x", command: "make" }],
+    });
+    assert.equal(world.state("s1").exchanges ?? undefined, undefined);
+  });
+
+  it("leaves a subagent's session alone", async () => {
+    await oc.emit({ type: "session.created", data: { sessionID: "child", parentID: "s1" } });
+    const before = api.requests.length;
+    await oc.hooks["session.prompt"]({ sessionID: "child", prompt: { text: QUESTION } });
+    assert.equal(api.requests.length, before);
+    const request = { sessionID: "child", system: [], messages: [], options: {} };
+    oc.hooks["session.context"](request);
+    assert.deepEqual(request.system, []);
+  });
+
+  it("sends what is left when the session is compacted or deleted", async () => {
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: "short" } });
+    await oc.emit({ type: "session.text.ended", data: { sessionID: "s1", text: "Done." } });
+    await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
+    await oc.hooks["session.compaction"]({ sessionID: "s1", system: [], messages: [], options: {}, tools: {} });
+    assert.ok(await until(() => api.routes().includes("POST /v2/memory/add")), "the rest was sent");
+    assert.equal(api.requests.find((r) => r.route === "POST /v2/memory/add").body.items.length, 2);
+  });
+});
+
+describe("the check before asking", () => {
+  it("sends a reply that asks what memory holds back once, as a synthetic message", async () => {
+    // The first prompt's search finds nothing; the check's search finds the answer.
+    api = await fakeApi({ "POST /v2/memory/search": [[200, { query: "q", memories: [], notes: [] }], [200, SEARCH]] });
+    world = scratch(api);
+    await load();
+    const said = "Set up the storage for the billing invoices in the new service, please.";
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: said } });
+    await oc.emit({ type: "session.text.ended", data: { sessionID: "s1", text: "Which database should the billing invoices use?" } });
+    await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
+    assert.equal(oc.synthetic.length, 1);
+    assert.match(oc.synthetic[0].text, /The billing invoices use MySQL\./);
+    // The agent looks, answers, and the turn is recorded once, with no second check.
+    await oc.emit({ type: "session.text.ended", data: { sessionID: "s1", text: "MySQL, as you decided." } });
+    await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
+    assert.equal(oc.synthetic.length, 1);
+    const exchanges = world.state("s1").exchanges;
+    assert.equal(exchanges.length, 1);
+    assert.equal(exchanges[0].assistant, "MySQL, as you decided.");
+  });
+});
+
+describe("signed out", () => {
+  beforeEach(async () => {
+    api = await fakeApi();
+    world = scratch(api, { key: false });
+    await load();
+  });
+
+  it("gives the lines and says recall is off; nothing is read or sent", async () => {
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+    const request = { sessionID: "s1", system: [], messages: [], options: {} };
+    oc.hooks["session.context"](request);
+    assert.equal(request.system.length, 1);
+    assert.ok(request.system[0].text.startsWith(LINES_START));
+    assert.match(request.system[0].text, /Automatic recall and saving are off/);
+    assert.match(request.system[0].text, /run opencode sign-in/);
+    assert.deepEqual(api.requests, []);
+  });
+
+  it("offers the sign-in as the memory tools' one tool", async () => {
+    const child = spawn("node", [SCRIPT, "run", HOST, "mcp"], { env: world.env, stdio: ["pipe", "pipe", "ignore"] });
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    const send = (m) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } } });
+    send({ id: 2, method: "tools/list", params: {} });
+    assert.ok(await until(() => out.includes('"id":2')));
+    child.kill();
+    const answers = out.trim().split("\n").map((line) => JSON.parse(line));
+    assert.match(answers[0].result.instructions, /not signed in for OpenCode/);
+    assert.deepEqual(answers[1].result.tools.map((t) => t.name), ["alexein_sign_in"]);
+    assert.deepEqual(api.requests, []);
+  });
+});
+
+describe("pieces", () => {
+  it("names OpenCode's tools as Claude Code's", () => {
+    assert.deepEqual(asClaudeTool("write", { path: "a.py" }), ["Write", { file_path: "a.py" }]);
+    assert.deepEqual(asClaudeTool("edit", { path: "a.py" }), ["Edit", { file_path: "a.py" }]);
+    assert.deepEqual(asClaudeTool("patch", { patchText: "*** Begin Patch" }), ["apply_patch", { input: "*** Begin Patch" }]);
+    assert.deepEqual(asClaudeTool("shell", { command: "ls" }), ["Bash", { command: "ls" }]);
+    assert.deepEqual(asClaudeTool("alexein-ai_memory_search", { query: "q" }), ["alexein-ai_memory_search", { query: "q" }]);
+  });
+
+  it("reads what the script prints, and nothing else", () => {
+    assert.equal(contextOf('{"additionalContext":"x"}'), "x");
+    assert.equal(contextOf(""), "");
+    assert.equal(contextOf("not json"), "");
+    assert.equal(reasonOf('{"decision":"block","reason":"look"}'), "look");
+    assert.equal(reasonOf('{"additionalContext":"x"}'), "");
+  });
+
+  it("carries the hooks script with an OpenCode host", () => {
+    const script = fs.readFileSync(SCRIPT, "utf8");
+    assert.match(script, /host\("opencode", "OpenCode", \{ client: "opencode", tools: true \}\)/);
+  });
+});

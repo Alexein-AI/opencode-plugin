@@ -1,0 +1,37 @@
+{
+  "name": "@alexein/opencode",
+  "version": "1.0.0",
+  "description": "Alexein AI for OpenCode: your personal memory, shared across OpenCode, Claude, ChatGPT, Cursor and your other AI tools. OpenCode searches what you have told any of them and saves new facts.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "scripts/alexein_hooks.mjs",
+    "skills/alexein-memory/SKILL.md",
+    "assets/logo.png",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "memory",
+    "mcp",
+    "alexein-ai"
+  ],
+  "author": "Alexein AI <zainali@alexein.ai> (https://alexein.ai)",
+  "homepage": "https://docs.alexein.ai/mcp/opencode",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Alexein-AI/opencode-plugin.git"
+  },
+  "license": "MIT"
+}

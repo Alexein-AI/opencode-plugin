@@ -1,0 +1,281 @@
+// Alexein for OpenCode 2: the person's own memory in every session.
+//
+// OpenCode runs server plugins in its own process and has no command hooks, so this plugin is the
+// agent's side of Alexein's hooks script (`scripts/alexein_hooks.mjs`, the same file the Claude
+// Code, Cursor, Copilot and Antigravity plugins carry). Each hook runs it as
+// `node alexein_hooks.mjs run opencode <action>`, with Claude Code's fields on stdin, and reads
+// `{ additionalContext }` back:
+//
+//   prompt                  a session's first prompt starts it (session-start: how Alexein is used,
+//                           and the person's profile); every prompt is looked up (prompt)
+//   context                 what those returned goes into the system prompt of each model request
+//   tool execute.after      a file changed or a command run (tool, tool-failed)
+//   experimental.idle       the turn's reply is recorded (stop); a reply that asks what memory may
+//                           hold is sent back once as a synthetic message
+//   compaction, deletion    what the session has not sent goes (flush)
+//
+// It also adds the memory tools, as the script's own MCP server on the same sign-in, and the
+// memory skill. Every hook fails closed and silent: a session never waits on Alexein for longer
+// than the script's own budgets, and never stops on it.
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+
+export const HOST = "opencode";
+/** The memory tools' server, named as the other agents' plugins name it. */
+export const SERVER = "alexein-ai";
+export const SCRIPT = fileURLToPath(new URL("./scripts/alexein_hooks.mjs", import.meta.url));
+export const SKILL = fileURLToPath(new URL("./skills/alexein-memory/SKILL.md", import.meta.url));
+const SKILL_ID = "alexein-memory";
+
+/** Seconds each action may take before it is given up: the script's own budgets, and some room. */
+const BUDGET = { "session-start": 10, prompt: 10, stop: 10, tool: 5, "tool-failed": 5, flush: 5 };
+const COMMAND_BUDGET = 15;
+/** How long a turn's end waits for its reply's text, which comes on the event stream. */
+const REPLY_WAIT = 500;
+
+/** OpenCode's tools by Claude Code's names, which the script reads. */
+export function asClaudeTool(name, input) {
+  const given = input && typeof input === "object" ? input : {};
+  switch (String(name).toLowerCase()) {
+    case "write":
+      return ["Write", { file_path: given.path ?? given.filePath }];
+    case "edit":
+    case "multiedit":
+      return ["Edit", { file_path: given.path ?? given.filePath }];
+    case "patch":
+    case "apply_patch":
+      return ["apply_patch", { input: given.patchText ?? given.patch ?? "" }];
+    case "shell":
+    case "bash":
+      return ["Bash", { command: given.command }];
+    default:
+      return [String(name), given];
+  }
+}
+
+/**
+ * One action of the script, `payload` as its JSON input; what it printed ("" on any failure). The
+ * script is run with `node` from PATH (Node.js 20 or later), as every Alexein plugin runs it.
+ */
+export function run(action, payload = {}, { env = process.env, node = "node", budget } = {}) {
+  return new Promise((done) => {
+    let out = "";
+    let child;
+    try {
+      child = spawn(node, [SCRIPT, "run", HOST, action], {
+        env,
+        stdio: ["pipe", "pipe", "ignore"],
+        windowsHide: true,
+      });
+    } catch {
+      done("");
+      return;
+    }
+    const timer = setTimeout(() => child.kill(), (budget ?? BUDGET[action] ?? 10) * 1000);
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.on("error", () => {
+      clearTimeout(timer);
+      done("");
+    });
+    child.on("close", () => {
+      clearTimeout(timer);
+      done(out.trim());
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+
+/** What an action handed back for the model; "" for nothing. */
+export function contextOf(out) {
+  try {
+    const parsed = JSON.parse(out);
+    return typeof parsed?.additionalContext === "string" ? parsed.additionalContext : "";
+  } catch {
+    return "";
+  }
+}
+
+/** The reason a turn's end sends the agent back once; "" lets it end. */
+export function reasonOf(out) {
+  try {
+    const parsed = JSON.parse(out);
+    return parsed?.decision === "block" && typeof parsed.reason === "string" ? parsed.reason : "";
+  } catch {
+    return "";
+  }
+}
+
+/** The memory skill as OpenCode takes one: its description, and the body after the frontmatter. */
+export function skillInfo(file = SKILL) {
+  const text = fs.readFileSync(file, "utf8");
+  const found = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(text);
+  const head = found ? found[1] : "";
+  const description = /^description:\s*"?(.*?)"?\s*$/m.exec(head)?.[1] ?? "";
+  return { id: SKILL_ID, name: SKILL_ID, description, path: file, content: (found ? found[2] : text).trim() };
+}
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const mentionsAlexein = (name) => /alexein/i.test(name);
+
+/** The commands, each one of the script's: what it printed is put in the session, with no model call. */
+const COMMANDS = [
+  ["alexein-sign-in", "sign-in", "Sign Alexein in through your browser: the memory tools, recall and saving sessions."],
+  ["alexein-status", "status", "Whether Alexein is signed in, and whether recall and saving are on or paused."],
+  ["alexein-pause", "pause", "Pause Alexein's recall and saving; the memory tools keep working."],
+  ["alexein-resume", "resume", "Resume Alexein's recall and saving after a pause."],
+];
+
+export async function setup(ctx, { env = process.env, node = "node" } = {}) {
+  const cwd = ctx.location?.directory ?? process.cwd();
+  const runs = (action, payload, budget) => run(action, payload, { env, node, budget });
+  /** What each session holds between its hooks, by session id. */
+  const sessions = new Map();
+  /** Sessions a subagent runs in: their prompts are the agent's, not the person's. */
+  const children = new Set();
+  const registrations = [];
+  const keep = async (registering) => {
+    try {
+      registrations.push(await registering);
+    } catch {
+      // An OpenCode without this hook: the rest still works.
+    }
+  };
+  const ours = (sessionID) => {
+    const sid = String(sessionID ?? "");
+    return sid && !children.has(sid) ? sid : "";
+  };
+
+  await keep(
+    ctx.mcp.transform((editor) => {
+      // An Alexein server the person added themselves (`opencode mcp add alexein`) is left as it is.
+      if (editor.list().some(([name]) => mentionsAlexein(name))) return;
+      editor.set(SERVER, {
+        type: "local",
+        command: [node, SCRIPT, "run", HOST, "mcp"],
+        codemode: false,
+        timeout: { startup: 20000 },
+      });
+    }),
+  );
+  await keep(
+    ctx.skill.transform((editor) => {
+      if (!editor.get(SKILL_ID)) editor.add(skillInfo());
+    }),
+  );
+  await keep(
+    ctx.command.transform((editor) => {
+      for (const [name, action, description] of COMMANDS) {
+        editor.add({
+          name,
+          description,
+          execute: async ({ sessionID }) => {
+            const said = await runs(action, {}, COMMAND_BUDGET);
+            if (!said) return;
+            await ctx.session.synthetic({ sessionID, text: said, description: "Alexein", resume: false });
+          },
+        });
+      }
+    }),
+  );
+
+  await keep(
+    ctx.session.hook("prompt", async (input) => {
+      const sid = ours(input.sessionID);
+      if (!sid) return;
+      const base = { session_id: sid, cwd };
+      let state = sessions.get(sid);
+      const jobs = [];
+      if (!state) {
+        state = { start: "", recall: "", reply: "", caught: false };
+        sessions.set(sid, state);
+        jobs.push(runs("session-start", { ...base, source: "startup" }).then((out) => (state.start = contextOf(out))));
+      }
+      state.reply = "";
+      state.caught = false;
+      state.recall = "";
+      const said = String(input.prompt?.text ?? "");
+      jobs.push(runs("prompt", { ...base, prompt: said }).then((out) => (state.recall = contextOf(out))));
+      await Promise.all(jobs);
+    }),
+  );
+
+  await keep(
+    ctx.session.hook("context", (input) => {
+      const state = sessions.get(ours(input.sessionID));
+      if (!state) return;
+      for (const text of [state.start, state.recall]) if (text) input.system.push({ type: "text", text });
+    }),
+  );
+
+  await keep(
+    ctx.tool.hook("execute.after", async (input) => {
+      const sid = ours(input.sessionID);
+      if (!sid || !sessions.has(sid)) return;
+      const [tool_name, tool_input] = asClaudeTool(input.tool, input.input);
+      await runs(input.status === "error" ? "tool-failed" : "tool", { session_id: sid, cwd, tool_name, tool_input });
+    }),
+  );
+
+  await keep(
+    ctx.session.hook("experimental.idle", async (input) => {
+      const sid = ours(input.sessionID);
+      const state = sessions.get(sid);
+      // Work still running wakes the session, and this hook, again when it ends.
+      if (!state || input.background?.length) return;
+      for (let waited = 0; !state.reply && waited < REPLY_WAIT; waited += 50) await sleep(50);
+      const out = await runs("stop", {
+        session_id: sid,
+        cwd,
+        last_assistant_message: state.reply,
+        stop_hook_active: state.caught,
+      });
+      state.reply = "";
+      const reason = reasonOf(out);
+      if (!reason || state.caught) return;
+      state.caught = true;
+      await ctx.session.synthetic({ sessionID: sid, text: reason, description: "Alexein: memory first" });
+    }),
+  );
+
+  await keep(
+    ctx.session.hook("compaction", async (input) => {
+      const sid = ours(input.sessionID);
+      if (sid && sessions.has(sid)) await runs("flush", { session_id: sid, cwd });
+    }),
+  );
+
+  // The reply's text, subagents' sessions, and deleted sessions come on the event stream.
+  const stream = new AbortController();
+  const watching = (async () => {
+    try {
+      const events = ctx.event.subscribe({
+        types: ["session.created", "session.text.ended", "session.deleted"],
+        signal: stream.signal,
+      });
+      for await (const event of events) {
+        const data = event?.data ?? {};
+        const sid = String(data.sessionID ?? "");
+        if (event.type === "session.created" && data.parentID) children.add(sid);
+        else if (event.type === "session.text.ended" && sessions.has(sid)) sessions.get(sid).reply = String(data.text ?? "");
+        else if (event.type === "session.deleted" && sessions.has(sid)) {
+          sessions.delete(sid);
+          await runs("flush", { session_id: sid, cwd });
+        }
+      }
+    } catch {
+      // The stream ended or OpenCode stopped: sessions are swept at the next session start.
+    }
+  })();
+
+  return async () => {
+    stream.abort();
+    await Promise.all([...sessions.keys()].map((sid) => runs("flush", { session_id: sid, cwd })));
+    await Promise.allSettled(registrations.map((registration) => registration.dispose()));
+    await Promise.race([watching, sleep(1000)]);
+  };
+}
+
+export default { id: "alexein", setup: (ctx) => setup(ctx) };
