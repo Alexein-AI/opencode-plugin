@@ -6,8 +6,8 @@ and saves new facts as you work, so the next session, and your other apps, pick 
 The plugin adds the memory tools, as an MCP server named `alexein-ai` that reaches Alexein at
 `https://api.alexein.ai/v1/mcp` with the plugin's own sign-in; a skill, `alexein-memory`, that tells the agent when to
 search and when to save; and hooks that bring memory into each session and save it as you work (below). It is for
-OpenCode 2 or newer, and needs [Node.js](https://nodejs.org) 20 or later on your `PATH`. The full tool list is at
-[docs.alexein.ai/mcp/tools](https://docs.alexein.ai/mcp/tools).
+OpenCode 2, tested with OpenCode 2.5.0, and needs [Node.js](https://nodejs.org) 20 or later on your `PATH`. The full
+tool list is at [docs.alexein.ai/mcp/tools](https://docs.alexein.ai/mcp/tools).
 
 ## One memory across your AI tools
 
@@ -46,12 +46,14 @@ whenever you like. The same sign-in turns on recall and saving your sessions (be
 `"tools_save": false` in `~/.config/alexein/hooks.json` (or set `ALEXEIN_TOOLS_SAVE=false`).
 
 If you leave the sign-in, it opens again at most once a day, three times in all; after **Cancel** it never opens by
-itself again. Sessions over SSH or in CI never open a browser. The key it makes is a personal key labelled
-**OpenCode · your computer's name**, listed under **My memory › Personal keys**, and kept in
-`~/.alexein/hooks/opencode/`, readable only by you. Instead, a key of your own can go in `ALEXEIN_API_KEY` (a personal
-key from **My memory › Personal keys**, **Read and write**; or `api_key` in `~/.config/alexein/hooks.json`). It is used
-only once Alexein says it is a personal key: a project's key (the one your own app uses) would save your sessions to
-an app user of that project.
+itself again. Sessions over SSH or in CI never open a browser: there `/alexein-sign-in` shows an address instead. Open
+it in a browser on any computer, sign in and select **Allow**; the page then shows a code, which you give back within
+10 minutes with the command the session shows (`echo <the code> | node ".../alexein_hooks.mjs" run opencode
+sign-in-code`). The key it makes is a personal key labelled **OpenCode · your computer's name**, listed under **My
+memory › Personal keys**, and kept in `~/.alexein/hooks/opencode/`, readable only by you. Instead, a key of your own
+can go in `ALEXEIN_API_KEY` (a personal key from **My memory › Personal keys**, **Read and write**; or `api_key` in
+`~/.config/alexein/hooks.json`). It is used only once Alexein says it is a personal key: a project's key (the one your
+own app uses) would save your sessions to an app user of that project.
 
 Everything saved can be seen, downloaded and erased in the Alexein app, under **My memory**. To disconnect, remove the
 plugin (`opencode plugin remove @alexein/opencode`), or revoke its key (**OpenCode · your computer's name**) under
