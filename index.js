@@ -24,6 +24,7 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const HOST = "opencode";
@@ -38,6 +39,8 @@ const BUDGET = { "session-start": 10, prompt: 10, "pre-tool": 5, stop: 10, tool:
 const COMMAND_BUDGET = 15;
 /** How long a turn's end waits for its reply's text, which comes on the event stream. */
 const REPLY_WAIT = 500;
+/** The most files of one patch looked up before it is applied. */
+export const PATCH_FILES = 3;
 
 /** OpenCode's tools by Claude Code's names, which the script reads. */
 export function asClaudeTool(name, input) {
@@ -80,10 +83,13 @@ export function editsOf(name, input) {
       const edits = [];
       let file = null;
       for (const line of String(given.patchText ?? "").split(/\r?\n/)) {
-        const header = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(line);
+        const header = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(line.trim());
+        const move = /^\*\*\* Move to: (.+)$/.exec(line.trimEnd());
         if (header) {
           file = header[1] === "Delete" ? null : { file_path: header[2].trim(), new_string: "" };
           if (file) edits.push(["Edit", file]);
+        } else if (file && move) {
+          file.file_path = move[1].trim();
         } else if (file && line.startsWith("+")) {
           file.new_string += line.slice(1) + "\n";
         }
@@ -171,6 +177,16 @@ const COMMANDS = [
 export async function setup(ctx, { env = process.env, node = "node", script = SCRIPT } = {}) {
   const cwd = ctx.location?.directory ?? process.cwd();
   const runs = (action, payload, budget) => run(action, payload, { env, node, script, budget });
+  /** A tool's file as OpenCode resolves it: within the project's folder. */
+  const located = ([tool_name, tool_input]) => {
+    const file = tool_input.file_path;
+    if (typeof file !== "string" || !file) return [tool_name, tool_input];
+    return [tool_name, { ...tool_input, file_path: path.resolve(cwd, file) }];
+  };
+  /** ALEXEIN_RECALL_BEFORE_EDIT as the script reads it: off unless set to anything but 0, false, no or off. */
+  const recallEdit = !["", "0", "false", "no", "off"].includes(
+    String(env.ALEXEIN_RECALL_BEFORE_EDIT ?? "").trim().toLowerCase(),
+  );
   /** What each session holds between its hooks, by session id. */
   const sessions = new Map();
   /** Sessions a subagent runs in: their prompts are the agent's, not the person's. */
@@ -254,13 +270,13 @@ export async function setup(ctx, { env = process.env, node = "node", script = SC
     ctx.tool.hook("execute.before", async (input) => {
       const sid = ours(input.sessionID);
       // A Code Mode program's own calls are left alone: holding one back would stop the program partway.
-      if (!sid || !sessions.has(sid) || input.codemode) return;
-      const recalled = await Promise.all(
-        editsOf(input.tool, input.input).map(([tool_name, tool_input]) =>
-          runs("pre-tool", { session_id: sid, cwd, tool_name, tool_input }).then(contextOf),
-        ),
-      );
-      const found = recalled.filter(Boolean);
+      if (!recallEdit || !sid || !sessions.has(sid) || input.codemode) return;
+      const found = [];
+      // One file after another, so a line shown for one file is not shown again for the next.
+      for (const [tool_name, tool_input] of editsOf(input.tool, input.input).slice(0, PATCH_FILES).map(located)) {
+        const context = contextOf(await runs("pre-tool", { session_id: sid, cwd, tool_name, tool_input }));
+        if (context) found.push(context);
+      }
       // OpenCode fails the call with what is thrown, before it asks for permission or runs the tool.
       if (found.length) throw new Error([HELD, ...found].join("\n\n"));
     }),
@@ -270,7 +286,7 @@ export async function setup(ctx, { env = process.env, node = "node", script = SC
     ctx.tool.hook("execute.after", async (input) => {
       const sid = ours(input.sessionID);
       if (!sid || !sessions.has(sid)) return;
-      const [tool_name, tool_input] = asClaudeTool(input.tool, input.input);
+      const [tool_name, tool_input] = located(asClaudeTool(input.tool, input.input));
       await runs(input.status === "error" ? "tool-failed" : "tool", { session_id: sid, cwd, tool_name, tool_input });
     }),
   );

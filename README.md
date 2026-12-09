@@ -75,7 +75,9 @@ Signed in, or with a key:
   edits a file in a session: the search names the file and up to six names from the edit, such as functions and
   settings, never the file's contents. When memory holds something about the file, that first edit is held back once
   with it, so the agent reads it before anything changes and then makes the edit again; you see a failed edit followed
-  by the edit. It too adds at most about 600 tokens, waits at most 2.5 seconds, and counts as one retrieval.
+  by the edit. Each file looked up adds at most about 600 tokens, holds the edit at most 5 seconds, and counts as one
+  retrieval. A patch has at most its first three files looked up, one after another, and a line shown for one is not
+  shown again for the next: at most three retrievals, about 1,800 tokens and 15 seconds.
 - **Saving sessions.** What you ask and the agent's final replies are saved to your memory, with the names of files
   changed and commands run (never their contents or output), five exchanges at a time; what is left goes when the
   session is compacted or deleted, or at a later session start. Anything that looks like a password, key or token is
