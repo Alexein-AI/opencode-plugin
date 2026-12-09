@@ -7,7 +7,7 @@ import fs from "node:fs";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
 import plugin, { asClaudeTool, contextOf, editsOf, HELD, HOST, reasonOf, SCRIPT, SERVER, setup, skillInfo } from "../index.js";
-import { fakeApi, fakeContext, KEY, PROFILE, scratch, scriptWithEditRecall, SEARCH, until } from "./helpers.mjs";
+import { fakeApi, fakeContext, KEY, PROFILE, scratch, SEARCH, until } from "./helpers.mjs";
 
 const QUESTION = "How did we set up the billing invoices again?";
 const LINES_START = "Alexein is connected over MCP. It is this person's own memory";
@@ -17,9 +17,9 @@ let world;
 let oc;
 let cleanup;
 
-async function load(options = {}, script = SCRIPT) {
+async function load(options = {}) {
   oc = fakeContext("/work/billing", options);
-  cleanup = await setup(oc.ctx, { env: world.env, script });
+  cleanup = await setup(oc.ctx, { env: world.env });
 }
 
 afterEach(async () => {
@@ -226,7 +226,7 @@ describe("before a file's first edit", () => {
     api = await fakeApi({ "POST /v2/memory/search": [[200, { query: "q", memories: [], notes: [] }], [200, SEARCH]] });
     world = scratch(api);
     if (flag) world.env.ALEXEIN_RECALL_BEFORE_EDIT = flag;
-    await load({}, scriptWithEditRecall(world.home));
+    await load();
     await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
   }
 
@@ -268,7 +268,7 @@ describe("before a file's first edit", () => {
     api = await fakeApi({ "POST /v2/memory/search": [[200, { query: "q", memories: [], notes: [] }]] });
     world = scratch(api);
     world.env.ALEXEIN_RECALL_BEFORE_EDIT = "1";
-    await load({}, scriptWithEditRecall(world.home));
+    await load();
     await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
     await oc.hooks["tool.execute.before"](edit({ path: INVOICES, oldString: "a", newString: "invoice_total = 2" }));
     assert.equal(searches().length, 2);
@@ -371,9 +371,7 @@ describe("pieces", () => {
     assert.match(fs.readFileSync(SCRIPT, "utf8"), /host\("opencode", "OpenCode", \{ client: "opencode",/);
   });
 
-  it("carries the hooks script that searches before a file's first edit in OpenCode", {
-    todo: "claude-plugins: the opencode host's editContext, at its next sync",
-  }, async () => {
+  it("carries the hooks script that searches before a file's first edit in OpenCode", async () => {
     const { HOSTS } = await import(SCRIPT);
     assert.equal(HOSTS[HOST].editContext, "pre");
   });
