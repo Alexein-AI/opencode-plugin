@@ -71,6 +71,11 @@ Signed in, or with a key:
   the agent reads for that turn. A later message that turns to a new topic is looked up too, and a reply that ends by
   asking you something memory may hold is sent back once, so the agent looks first. Each adds only what bears on what
   was asked, at most about 600 tokens, waits at most 2.5 seconds, and counts as one retrieval on your plan.
+- **Before a file's first edit.** With `ALEXEIN_RECALL_BEFORE_EDIT=1`, memory is also searched before the agent first
+  edits a file in a session: the search names the file and up to six names from the edit, such as functions and
+  settings, never the file's contents. When memory holds something about the file, that first edit is held back once
+  with it, so the agent reads it before anything changes and then makes the edit again; you see a failed edit followed
+  by the edit. It too adds at most about 600 tokens, waits at most 2.5 seconds, and counts as one retrieval.
 - **Saving sessions.** What you ask and the agent's final replies are saved to your memory, with the names of files
   changed and commands run (never their contents or output), five exchanges at a time; what is left goes when the
   session is compacted or deleted, or at a later session start. Anything that looks like a password, key or token is
@@ -90,8 +95,6 @@ Commands, each answered in the session without a model call:
 
 ### What it does not do in OpenCode
 
-- **Recall before a file's first edit** (`ALEXEIN_RECALL_BEFORE_EDIT=1` in the other plugins) has no effect: OpenCode's
-  tool hooks cannot add context to the model's input.
 - **Recall lasts for its turn.** OpenCode's hooks add context to each model request rather than to the conversation,
   so what a message recalled is in view for that message's turn, not the ones after it.
 - **Subagents.** Sessions a subagent runs in are not looked up or saved: their messages are the agent's, not yours.

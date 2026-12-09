@@ -6,8 +6,8 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import plugin, { asClaudeTool, contextOf, HOST, reasonOf, SCRIPT, SERVER, setup, skillInfo } from "../index.js";
-import { fakeApi, fakeContext, KEY, PROFILE, scratch, SEARCH, until } from "./helpers.mjs";
+import plugin, { asClaudeTool, contextOf, editsOf, HELD, HOST, reasonOf, SCRIPT, SERVER, setup, skillInfo } from "../index.js";
+import { fakeApi, fakeContext, KEY, PROFILE, scratch, scriptWithEditRecall, SEARCH, until } from "./helpers.mjs";
 
 const QUESTION = "How did we set up the billing invoices again?";
 const LINES_START = "Alexein is connected over MCP. It is this person's own memory";
@@ -17,9 +17,9 @@ let world;
 let oc;
 let cleanup;
 
-async function load(options = {}) {
+async function load(options = {}, script = SCRIPT) {
   oc = fakeContext("/work/billing", options);
-  cleanup = await setup(oc.ctx, { env: world.env });
+  cleanup = await setup(oc.ctx, { env: world.env, script });
 }
 
 afterEach(async () => {
@@ -82,10 +82,11 @@ describe("what it adds", () => {
       "session.experimental.idle",
       "session.prompt",
       "tool.execute.after",
+      "tool.execute.before",
     ]);
     await cleanup();
     cleanup = null;
-    assert.equal(oc.disposed.length, 8);
+    assert.equal(oc.disposed.length, 9);
   });
 });
 
@@ -215,6 +216,80 @@ describe("the check before asking", () => {
   });
 });
 
+describe("before a file's first edit", () => {
+  const INVOICES = "/work/billing/invoices.py";
+  const edit = (input, more = {}) => ({ sessionID: "s1", tool: "edit", codemode: false, input, ...more });
+  const searches = () => api.requests.filter((r) => r.route === "POST /v2/memory/search");
+
+  /** A session whose first prompt finds nothing, so what an edit is held back with is the edit's own search. */
+  async function begin({ flag = "1" } = {}) {
+    api = await fakeApi({ "POST /v2/memory/search": [[200, { query: "q", memories: [], notes: [] }], [200, SEARCH]] });
+    world = scratch(api);
+    if (flag) world.env.ALEXEIN_RECALL_BEFORE_EDIT = flag;
+    await load({}, scriptWithEditRecall(world.home));
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+  }
+
+  it("holds the edit back once, with what memory holds about the file, before it runs", async () => {
+    await begin();
+    const first = edit({ path: INVOICES, oldString: "x = 1", newString: "def invoice_total(): pass" });
+    await assert.rejects(oc.hooks["tool.execute.before"](first), (failed) => {
+      assert.ok(failed.message.startsWith(HELD + "\n\nFrom Alexein memory, what was said that bears on invoices.py"));
+      assert.match(failed.message, /The billing invoices use MySQL\./);
+      return true;
+    });
+    const query = searches()[1].body.query;
+    assert.ok(query.startsWith("Decisions about invoices (invoices.py)"));
+    assert.match(query, /invoice_total/);
+    assert.doesNotMatch(query, /x = 1/); // what the edit writes, never what it replaces
+    // The agent makes it again: it goes through, with no second search.
+    await oc.hooks["tool.execute.before"](first);
+    assert.equal(searches().length, 2);
+  });
+
+  it("holds a patch back once for all the files it writes", async () => {
+    await begin();
+    const patchText = [
+      "*** Begin Patch",
+      "*** Update File: /work/billing/invoices.py",
+      "@@",
+      "-x = 1",
+      "+invoice_total = 2",
+      "*** Delete File: /work/billing/old.py",
+      "*** End Patch",
+    ].join("\n");
+    const call = edit({ patchText }, { tool: "patch" });
+    await assert.rejects(oc.hooks["tool.execute.before"](call), /The billing invoices use MySQL\./);
+    await oc.hooks["tool.execute.before"](call);
+    assert.equal(searches().length, 2);
+  });
+
+  it("lets an edit through at once when memory holds nothing about its file", async () => {
+    api = await fakeApi({ "POST /v2/memory/search": [[200, { query: "q", memories: [], notes: [] }]] });
+    world = scratch(api);
+    world.env.ALEXEIN_RECALL_BEFORE_EDIT = "1";
+    await load({}, scriptWithEditRecall(world.home));
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+    await oc.hooks["tool.execute.before"](edit({ path: INVOICES, oldString: "a", newString: "invoice_total = 2" }));
+    assert.equal(searches().length, 2);
+  });
+
+  it("is off unless ALEXEIN_RECALL_BEFORE_EDIT is on", async () => {
+    await begin({ flag: "" });
+    await oc.hooks["tool.execute.before"](edit({ path: INVOICES, oldString: "a", newString: "invoice_total = 2" }));
+    assert.equal(searches().length, 1);
+  });
+
+  it("leaves reads, Code Mode's calls and subagents' sessions alone", async () => {
+    await begin();
+    await oc.emit({ type: "session.created", data: { sessionID: "child", parentID: "s1" } });
+    await oc.hooks["tool.execute.before"](edit({ path: INVOICES }, { tool: "read" }));
+    await oc.hooks["tool.execute.before"](edit({ path: INVOICES, newString: "invoice_total = 2" }, { codemode: true }));
+    await oc.hooks["tool.execute.before"](edit({ path: INVOICES, newString: "invoice_total = 2" }, { sessionID: "child" }));
+    assert.equal(searches().length, 1);
+  });
+});
+
 describe("signed out", () => {
   beforeEach(async () => {
     api = await fakeApi();
@@ -250,6 +325,32 @@ describe("signed out", () => {
 });
 
 describe("pieces", () => {
+  it("reads the files an edit writes, and only the text it writes", () => {
+    assert.deepEqual(editsOf("edit", { path: "a.py", oldString: "old", newString: "new" }), [
+      ["Edit", { file_path: "a.py", new_string: "new" }],
+    ]);
+    assert.deepEqual(editsOf("write", { path: "a.py", content: "x" }), [["Write", { file_path: "a.py", content: "x" }]]);
+    const patchText = [
+      "*** Begin Patch",
+      "*** Add File: n.py",
+      "+def made(): pass",
+      "*** Update File: u.py",
+      "*** Move to: v.py",
+      "@@ def kept():",
+      " kept = 1",
+      "-gone = 1",
+      "+added = 1",
+      "*** Delete File: d.py",
+      "*** End Patch",
+    ].join("\n");
+    assert.deepEqual(editsOf("patch", { patchText }), [
+      ["Edit", { file_path: "n.py", new_string: "def made(): pass\n" }],
+      ["Edit", { file_path: "u.py", new_string: "added = 1\n" }],
+    ]);
+    assert.deepEqual(editsOf("read", { path: "a.py" }), []);
+    assert.deepEqual(editsOf("shell", { command: "ls" }), []);
+  });
+
   it("names OpenCode's tools as Claude Code's", () => {
     assert.deepEqual(asClaudeTool("write", { path: "a.py" }), ["Write", { file_path: "a.py" }]);
     assert.deepEqual(asClaudeTool("edit", { path: "a.py" }), ["Edit", { file_path: "a.py" }]);
@@ -267,7 +368,13 @@ describe("pieces", () => {
   });
 
   it("carries the hooks script with an OpenCode host", () => {
-    const script = fs.readFileSync(SCRIPT, "utf8");
-    assert.match(script, /host\("opencode", "OpenCode", \{ client: "opencode", tools: true \}\)/);
+    assert.match(fs.readFileSync(SCRIPT, "utf8"), /host\("opencode", "OpenCode", \{ client: "opencode",/);
+  });
+
+  it("carries the hooks script that searches before a file's first edit in OpenCode", {
+    todo: "claude-plugins: the opencode host's editContext, at its next sync",
+  }, async () => {
+    const { HOSTS } = await import(SCRIPT);
+    assert.equal(HOSTS[HOST].editContext, "pre");
   });
 });

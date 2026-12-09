@@ -9,6 +9,10 @@
 //   prompt                  a session's first prompt starts it (session-start: how Alexein is used,
 //                           and the person's profile); every prompt is looked up (prompt)
 //   context                 what those returned goes into the system prompt of each model request
+//   tool execute.before     with ALEXEIN_RECALL_BEFORE_EDIT=1, a file's first edit in a session
+//                           (pre-tool): when memory holds something about the file, the edit is held
+//                           back once with that as its error, so the agent reads it before the edit
+//                           lands and makes the edit again
 //   tool execute.after      a file changed or a command run (tool, tool-failed)
 //   experimental.idle       the turn's reply is recorded (stop); a reply that asks what memory may
 //                           hold is sent back once as a synthetic message
@@ -30,7 +34,7 @@ export const SKILL = fileURLToPath(new URL("./skills/alexein-memory/SKILL.md", i
 const SKILL_ID = "alexein-memory";
 
 /** Seconds each action may take before it is given up: the script's own budgets, and some room. */
-const BUDGET = { "session-start": 10, prompt: 10, stop: 10, tool: 5, "tool-failed": 5, flush: 5 };
+const BUDGET = { "session-start": 10, prompt: 10, "pre-tool": 5, stop: 10, tool: 5, "tool-failed": 5, flush: 5 };
 const COMMAND_BUDGET = 15;
 /** How long a turn's end waits for its reply's text, which comes on the event stream. */
 const REPLY_WAIT = 500;
@@ -55,16 +59,52 @@ export function asClaudeTool(name, input) {
   }
 }
 
+/** What heads the memory an edit is held back with, so the agent makes the edit again. */
+export const HELD =
+  "Not applied, and nothing was changed: Alexein memory holds what was said about this edit's file," +
+  " shown once before its first edit in this session. Check the edit against it, then make it again," +
+  " as it was or changed; it will not be held back again.";
+
+/**
+ * The files an edit tool writes, each as Claude Code's Write or Edit of it with only the text it
+ * writes (a patch's added lines); none for any other tool or a file the patch deletes.
+ */
+export function editsOf(name, input) {
+  const given = input && typeof input === "object" ? input : {};
+  switch (String(name).toLowerCase()) {
+    case "write":
+      return [["Write", { file_path: given.path, content: given.content }]];
+    case "edit":
+      return [["Edit", { file_path: given.path, new_string: given.newString }]];
+    case "patch": {
+      const edits = [];
+      let file = null;
+      for (const line of String(given.patchText ?? "").split(/\r?\n/)) {
+        const header = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(line);
+        if (header) {
+          file = header[1] === "Delete" ? null : { file_path: header[2].trim(), new_string: "" };
+          if (file) edits.push(["Edit", file]);
+        } else if (file && line.startsWith("+")) {
+          file.new_string += line.slice(1) + "\n";
+        }
+      }
+      return edits;
+    }
+    default:
+      return [];
+  }
+}
+
 /**
  * One action of the script, `payload` as its JSON input; what it printed ("" on any failure). The
  * script is run with `node` from PATH (Node.js 20 or later), as every Alexein plugin runs it.
  */
-export function run(action, payload = {}, { env = process.env, node = "node", budget } = {}) {
+export function run(action, payload = {}, { env = process.env, node = "node", script = SCRIPT, budget } = {}) {
   return new Promise((done) => {
     let out = "";
     let child;
     try {
-      child = spawn(node, [SCRIPT, "run", HOST, action], {
+      child = spawn(node, [script, "run", HOST, action], {
         env,
         stdio: ["pipe", "pipe", "ignore"],
         windowsHide: true,
@@ -128,9 +168,9 @@ const COMMANDS = [
   ["alexein-resume", "resume", "Resume Alexein's recall and saving after a pause."],
 ];
 
-export async function setup(ctx, { env = process.env, node = "node" } = {}) {
+export async function setup(ctx, { env = process.env, node = "node", script = SCRIPT } = {}) {
   const cwd = ctx.location?.directory ?? process.cwd();
-  const runs = (action, payload, budget) => run(action, payload, { env, node, budget });
+  const runs = (action, payload, budget) => run(action, payload, { env, node, script, budget });
   /** What each session holds between its hooks, by session id. */
   const sessions = new Map();
   /** Sessions a subagent runs in: their prompts are the agent's, not the person's. */
@@ -154,7 +194,7 @@ export async function setup(ctx, { env = process.env, node = "node" } = {}) {
       if (editor.list().some(([name]) => mentionsAlexein(name))) return;
       editor.set(SERVER, {
         type: "local",
-        command: [node, SCRIPT, "run", HOST, "mcp"],
+        command: [node, script, "run", HOST, "mcp"],
         codemode: false,
         timeout: { startup: 20000 },
       });
@@ -207,6 +247,22 @@ export async function setup(ctx, { env = process.env, node = "node" } = {}) {
       const state = sessions.get(ours(input.sessionID));
       if (!state) return;
       for (const text of [state.start, state.recall]) if (text) input.system.push({ type: "text", text });
+    }),
+  );
+
+  await keep(
+    ctx.tool.hook("execute.before", async (input) => {
+      const sid = ours(input.sessionID);
+      // A Code Mode program's own calls are left alone: holding one back would stop the program partway.
+      if (!sid || !sessions.has(sid) || input.codemode) return;
+      const recalled = await Promise.all(
+        editsOf(input.tool, input.input).map(([tool_name, tool_input]) =>
+          runs("pre-tool", { session_id: sid, cwd, tool_name, tool_input }).then(contextOf),
+        ),
+      );
+      const found = recalled.filter(Boolean);
+      // OpenCode fails the call with what is thrown, before it asks for permission or runs the tool.
+      if (found.length) throw new Error([HELD, ...found].join("\n\n"));
     }),
   );
 

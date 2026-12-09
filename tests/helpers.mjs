@@ -6,8 +6,27 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { SCRIPT } from "../index.js";
 
 export const KEY = "tm_testkey_0123456789abcdef";
+
+/**
+ * The hooks script, run so that it searches before a file's first edit in OpenCode: a module in
+ * `folder` that sets the opencode host's `editContext` to "pre" and runs the script. claude-plugins
+ * owns that setting; once its next sync brings it here, setting it changes nothing.
+ */
+export function scriptWithEditRecall(folder) {
+  const file = path.join(folder, "alexein_hooks_pre.mjs");
+  fs.writeFileSync(
+    file,
+    `import { HOSTS, main } from ${JSON.stringify(pathToFileURL(SCRIPT).href)};\n` +
+      `HOSTS.opencode.editContext = "pre";\n` +
+      `process.exitCode = await main(process.argv);\n`,
+  );
+  return file;
+}
 
 export const SEARCH = {
   query: "q",
