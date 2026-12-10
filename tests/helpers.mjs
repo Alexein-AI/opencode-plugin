@@ -110,19 +110,31 @@ export function fakeContext(directory, { servers = {}, options = {} } = {}) {
   const queued = [];
   let ended = false;
   const registration = (name) => ({ dispose: async () => disposed.push(name) });
+  const mcpEdits = [];
+  const reloads = [];
+  const runMcp = (edit) =>
+    edit({
+      list: () => [...mcp.entries()],
+      get: (name) => mcp.get(name),
+      set: (name, config) => mcp.set(name, config),
+      update: () => {},
+      remove: (name) => mcp.delete(name),
+    });
   const ctx = {
     location: { directory },
     options,
     mcp: {
       transform: async (edit) => {
-        edit({
-          list: () => [...mcp.entries()],
-          get: (name) => mcp.get(name),
-          set: (name, config) => mcp.set(name, config),
-          update: () => {},
-          remove: (name) => mcp.delete(name),
-        });
+        mcpEdits.push(edit);
+        runMcp(edit);
         return registration("mcp");
+      },
+      // As OpenCode reloads: the configured servers again, and every transform run on them.
+      reload: async () => {
+        reloads.push(Date.now());
+        mcp.clear();
+        for (const [name, config] of Object.entries(servers)) mcp.set(name, config);
+        mcpEdits.forEach(runMcp);
       },
     },
     skill: {
@@ -175,6 +187,7 @@ export function fakeContext(directory, { servers = {}, options = {} } = {}) {
     ctx,
     hooks,
     mcp,
+    reloads,
     skills,
     commands,
     synthetic,
