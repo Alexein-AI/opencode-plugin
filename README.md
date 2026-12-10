@@ -6,8 +6,8 @@ and saves new facts as you work, so the next session, and your other apps, pick 
 The plugin adds the memory tools, as an MCP server named `alexein-ai` that reaches Alexein at
 `https://api.alexein.ai/v1/mcp` with the plugin's own sign-in; a skill, `alexein-memory`, that tells the agent when to
 search and when to save; and hooks that bring memory into each session and save it as you work (below). It is for
-OpenCode 2 or newer, and needs [Node.js](https://nodejs.org) 20 or later on your `PATH`. The full tool list is at
-[docs.alexein.ai/mcp/tools](https://docs.alexein.ai/mcp/tools).
+OpenCode 2, tested with OpenCode 2.5.0, and needs [Node.js](https://nodejs.org) 20 or later on your `PATH`. The full
+tool list is at [docs.alexein.ai/mcp/tools](https://docs.alexein.ai/mcp/tools).
 
 ## One memory across your AI tools
 
@@ -46,12 +46,14 @@ whenever you like. The same sign-in turns on recall and saving your sessions (be
 `"tools_save": false` in `~/.config/alexein/hooks.json` (or set `ALEXEIN_TOOLS_SAVE=false`).
 
 If you leave the sign-in, it opens again at most once a day, three times in all; after **Cancel** it never opens by
-itself again. Sessions over SSH or in CI never open a browser. The key it makes is a personal key labelled
-**OpenCode · your computer's name**, listed under **My memory › Personal keys**, and kept in
-`~/.alexein/hooks/opencode/`, readable only by you. Instead, a key of your own can go in `ALEXEIN_API_KEY` (a personal
-key from **My memory › Personal keys**, **Read and write**; or `api_key` in `~/.config/alexein/hooks.json`). It is used
-only once Alexein says it is a personal key: a project's key (the one your own app uses) would save your sessions to
-an app user of that project.
+itself again. Sessions over SSH or in CI never open a browser: there `/alexein-sign-in` shows an address instead. Open
+it in a browser on any computer, sign in and select **Allow**; the page then shows a code, which you give back within
+10 minutes with the command the session shows (`echo <the code> | node ".../alexein_hooks.mjs" run opencode
+sign-in-code`). The key it makes is a personal key labelled **OpenCode · your computer's name**, listed under **My
+memory › Personal keys**, and kept in `~/.alexein/hooks/opencode/`, readable only by you. Instead, a key of your own
+can go in `ALEXEIN_API_KEY` (a personal key from **My memory › Personal keys**, **Read and write**; or `api_key` in
+`~/.config/alexein/hooks.json`). It is used only once Alexein says it is a personal key: a project's key (the one your
+own app uses) would save your sessions to an app user of that project.
 
 Everything saved can be seen, downloaded and erased in the Alexein app, under **My memory**. To disconnect, remove the
 plugin (`opencode plugin remove @alexein/opencode`), or revoke its key (**OpenCode · your computer's name**) under
@@ -71,6 +73,13 @@ Signed in, or with a key:
   the agent reads for that turn. A later message that turns to a new topic is looked up too, and a reply that ends by
   asking you something memory may hold is sent back once, so the agent looks first. Each adds only what bears on what
   was asked, at most about 600 tokens, waits at most 2.5 seconds, and counts as one retrieval on your plan.
+- **Before a file's first edit.** With `ALEXEIN_RECALL_BEFORE_EDIT=1`, memory is also searched before the agent first
+  edits a file in a session: the search names the file and up to six names from the edit, such as functions and
+  settings, never the file's contents. When memory holds something about the file, that first edit is held back once
+  with it, so the agent reads it before anything changes and then makes the edit again; you see a failed edit followed
+  by the edit. Each file looked up adds at most about 600 tokens, holds the edit at most 5 seconds, and counts as one
+  retrieval. A patch has at most its first three files looked up, one after another, and a line shown for one is not
+  shown again for the next: at most three retrievals, about 1,800 tokens and 15 seconds.
 - **Saving sessions.** What you ask and the agent's final replies are saved to your memory, with the names of files
   changed and commands run (never their contents or output), five exchanges at a time; what is left goes when the
   session is compacted or deleted, or at a later session start. Anything that looks like a password, key or token is
@@ -90,8 +99,6 @@ Commands, each answered in the session without a model call:
 
 ### What it does not do in OpenCode
 
-- **Recall before a file's first edit** (`ALEXEIN_RECALL_BEFORE_EDIT=1` in the other plugins) has no effect: OpenCode's
-  tool hooks cannot add context to the model's input.
 - **Recall lasts for its turn.** OpenCode's hooks add context to each model request rather than to the conversation,
   so what a message recalled is in view for that message's turn, not the ones after it.
 - **Subagents.** Sessions a subagent runs in are not looked up or saved: their messages are the agent's, not yours.

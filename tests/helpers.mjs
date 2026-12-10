@@ -20,8 +20,9 @@ export const SEARCH = {
 export const PROFILE = { text: "How they asked to be helped:\n- Short answers, no preamble." };
 
 /**
- * The stand-in API. `answers` maps "METHOD /path" to a list of [status, body] given in turn (the
- * last one again once the list runs out); unknown routes answer 404. A personal key, by default.
+ * The stand-in API. `answers` maps "METHOD /path" to a list of [status, body, ms] given in turn (the
+ * last one again once the list runs out), each `ms` late; unknown routes answer 404. A personal key,
+ * by default.
  */
 export async function fakeApi(answers = {}) {
   const routes = {
@@ -45,9 +46,11 @@ export async function fakeApi(answers = {}) {
       const route = `${req.method} ${req.url.split("?")[0]}`;
       api.requests.push({ route, headers: req.headers, body });
       const list = routes[route];
-      const [status, answer] = list ? (list.length > 1 ? list.shift() : list[0]) : [404, { error: "no route" }];
-      res.writeHead(status, { "content-type": "application/json" });
-      res.end(JSON.stringify(answer));
+      const [status, answer, ms = 0] = list ? (list.length > 1 ? list.shift() : list[0]) : [404, { error: "no route" }];
+      setTimeout(() => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(answer));
+      }, ms);
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
