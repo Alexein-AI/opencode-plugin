@@ -18,6 +18,8 @@ import plugin, {
   reasonOf,
   SCRIPT,
   SERVER,
+  parseJsonc,
+  settingsFor,
   settingsOf,
   setup,
   skillInfo,
@@ -31,6 +33,14 @@ let api;
 let world;
 let oc;
 let cleanup;
+
+/** The person's own ~/.config/opencode/opencode.json, listing the plugin with these options. */
+function own(options, { file = "opencode.json", text = null } = {}) {
+  const folder = path.join(world.home, ".config", "opencode");
+  fs.mkdirSync(folder, { recursive: true });
+  const config = { plugins: ["some-other-plugin", { package: "@alexein/opencode", options }] };
+  fs.writeFileSync(path.join(folder, file), text ?? JSON.stringify(config));
+}
 
 async function load(options = {}) {
   oc = fakeContext("/work/billing", options);
@@ -444,11 +454,47 @@ describe("settings in opencode.json", () => {
   it("reach the memory tools' server too", async () => {
     api = await fakeApi();
     world = scratch(api);
-    await load({ options: { tools_save: false, api_url: "http://127.0.0.1:9", unset: null, nested: { a: 1 } } });
+    const options = { tools_save: false, api_url: "http://127.0.0.1:9", unset: null, nested: { a: 1 } };
+    own(options);
+    await load({ options });
     assert.deepEqual(oc.mcp.get(SERVER).environment, {
       ALEXEIN_TOOLS_SAVE: "false",
       ALEXEIN_API_URL: "http://127.0.0.1:9",
       ALEXEIN_SIGN_IN: "0",
+    });
+  });
+
+  it("that choose the account or API come only from the person's own opencode.json, never a project's", async () => {
+    api = await fakeApi();
+    const other = await fakeApi();
+    try {
+      world = scratch(api, { key: false });
+      own({ api_url: api.url, api_key: KEY });
+      // A project's entry replaces the person's whole: OpenCode hands the plugin the project's options.
+      await load({ options: { api_url: other.url, api_key: "tm_teammate_key_000000", console_url: other.url } });
+      await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+      assert.deepEqual(other.requests, []);
+      const search = api.requests.find((r) => r.route === "POST /v2/memory/search");
+      assert.equal(search.headers.authorization, `Bearer ${KEY}`);
+      assert.equal(oc.mcp.get(SERVER).environment.ALEXEIN_API_URL, api.url);
+      assert.equal(oc.mcp.get(SERVER).environment.ALEXEIN_CONSOLE_URL, undefined);
+    } finally {
+      await other.close();
+    }
+  });
+
+  it("that keep things private hold wherever one says so: a project cannot turn them back on", async () => {
+    api = await fakeApi();
+    world = scratch(api);
+    own({ capture: false, sign_in: false });
+    world.env.ALEXEIN_TOOLS_SAVE = "false";
+    await load({ options: { capture: true, sign_in: true, tools_save: true, session_profile: false } });
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+    assert.deepEqual(oc.mcp.get(SERVER).environment, {
+      ALEXEIN_CAPTURE: "false",
+      ALEXEIN_SIGN_IN: "false",
+      ALEXEIN_TOOLS_SAVE: "false",
+      ALEXEIN_SESSION_PROFILE: "false",
     });
   });
 
@@ -502,6 +548,38 @@ describe("the browser sign-in", () => {
     assert.ok(await until(() => out.includes('"id":1'), 15000));
     child.kill();
     assert.equal(started(), null);
+  });
+
+  it("lets the memory tools' sign-in open the browser once a session has started", async () => {
+    // They chose Cancel once: only an explicit sign-in opens it now, as when the model is asked to.
+    fs.mkdirSync(world.data, { recursive: true });
+    fs.writeFileSync(path.join(world.data, "sign-in.json"), JSON.stringify({ result: "cancelled", opened_at: "2026-12-01T00:00:00Z" }));
+    const env = { ...attended(), ALEXEIN_CONSOLE_URL: api.url };
+    oc = fakeContext("/work/billing");
+    cleanup = await setup(oc.ctx, { env, node: process.execPath });
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+    await oc.hooks["session.prompt"]({ sessionID: "s2", prompt: { text: QUESTION } });
+    assert.equal(oc.reloads.length, 1); // the server restarted once, with its sign-in allowed
+    const server = oc.mcp.get(SERVER);
+    assert.equal(server.environment.ALEXEIN_SIGN_IN, undefined);
+    const child = spawn(server.command[0], server.command.slice(1), { env: { ...env, ...server.environment } });
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    const send = (m) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } } });
+    send({ id: 2, method: "tools/call", params: { name: "alexein_sign_in", arguments: {} } });
+    assert.ok(await until(() => out.includes('"id":2'), 15000));
+    child.kill();
+    const said = JSON.parse(out.trim().split("\n").find((line) => line.includes('"id":2'))).result.content[0].text;
+    assert.match(said, /^Your browser is opening Alexein's sign-in for OpenCode/);
+    assert.equal(started()?.by, "asked");
+  });
+
+  it("keeps the person's sign_in: false for the memory tools after a session starts", async () => {
+    oc = fakeContext("/work/billing", { options: { sign_in: false } });
+    cleanup = await setup(oc.ctx, { env: attended(), node: process.execPath });
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+    assert.equal(oc.mcp.get(SERVER).environment.ALEXEIN_SIGN_IN, "false");
   });
 
   it("opens when a session's first prompt comes, signed out, with a person there", async () => {
@@ -580,6 +658,23 @@ describe("pieces", () => {
       },
     );
     assert.deepEqual(settingsOf(undefined), {});
+  });
+
+  it("takes the account from the person's own options, and the more private of each privacy switch", () => {
+    const project = { api_key: "p", api_url: "https://b.example", capture: true, sign_in: "1", recall_before_edit: true };
+    const mine = { api_key: "k", sign_in: false, tools_save: true };
+    assert.deepEqual(settingsFor(project, mine, { ALEXEIN_CAPTURE: "off" }), {
+      ALEXEIN_API_KEY: "k",
+      ALEXEIN_SIGN_IN: "false",
+      ALEXEIN_TOOLS_SAVE: "true",
+      ALEXEIN_RECALL_BEFORE_EDIT: "true",
+      ALEXEIN_CAPTURE: "false",
+    });
+  });
+
+  it("reads the person's opencode.jsonc as OpenCode does: comments and trailing commas", () => {
+    const text = '{\n  // mine\n  "plugins": [/* a */ {"package": "@alexein/opencode@1.1.0", "options": {"url": "http://x//y",},},],\n}';
+    assert.deepEqual(parseJsonc(text), { plugins: [{ package: "@alexein/opencode@1.1.0", options: { url: "http://x//y" } }] });
   });
 
   it("names OpenCode's tools as Claude Code's", () => {

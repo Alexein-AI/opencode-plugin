@@ -24,12 +24,15 @@
 //
 // OpenCode runs plugins in its background service, which keeps the environment it was started
 // with, so the settings the script reads from its environment come from the plugin's options in
-// opencode.json (`settingsOf`), over that environment. The browser sign-in opens only from a
-// session's first prompt: the memory tools' server, which OpenCode starts when it loads a project,
-// never opens it by itself.
+// opencode.json (`settingsFor`), over that environment. A project's opencode.json can replace the
+// person's options, so what chooses the account comes from their own file only, and a privacy
+// switch turned off anywhere stays off. The browser sign-in opens only from a session's first
+// prompt: the memory tools' server, which OpenCode starts when it loads a project, may open it
+// (when asked) only once a session has started.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -188,6 +191,75 @@ export function settingsOf(options) {
   return settings;
 }
 
+/** The settings a project's opencode.json may set; the privacy switches, which it may only turn off. */
+const PROJECT_SETTINGS = new Set([
+  "ALEXEIN_SESSION_PROFILE",
+  "ALEXEIN_RECALL_EVERY_PROMPT",
+  "ALEXEIN_ASK_CATCH",
+  "ALEXEIN_RECALL_BEFORE_EDIT",
+]);
+const PRIVATE_SETTINGS = ["ALEXEIN_CAPTURE", "ALEXEIN_SIGN_IN", "ALEXEIN_TOOLS_SAVE"];
+const isOff = (value) => ["false", "0", "no", "off"].includes(String(value ?? "").trim().toLowerCase());
+
+/**
+ * The script's settings from the options OpenCode gives the plugin (`given`, which a project's
+ * opencode.json replaces whole when it lists the plugin) and the person's own (`own`, from their
+ * global opencode.json): the account, the API and the rest from their own only; from a project,
+ * only how recall behaves; and each privacy switch off where any of these or the environment
+ * (`env`) turns it off.
+ */
+export function settingsFor(given, own, env = {}) {
+  const project = settingsOf(given);
+  const mine = settingsOf(own);
+  const settings = { ...mine };
+  for (const [name, value] of Object.entries(project)) if (PROJECT_SETTINGS.has(name)) settings[name] = value;
+  for (const name of PRIVATE_SETTINGS) if ([env[name], mine[name], project[name]].some(isOff)) settings[name] = "false";
+  return settings;
+}
+
+/** JSON with comments and trailing commas, as OpenCode reads opencode.jsonc. */
+export function parseJsonc(text) {
+  const STRING = /("(?:[^"\\]|\\.)*")/;
+  // Comments go, each string kept as it is (a `//` within one stays); then a comma left before } or ].
+  const plain = text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (found, string) => string ?? " ");
+  const parts = plain.split(STRING).map((part, at) => (at % 2 ? part : part.replace(/,(\s*[}\]])/g, "$1")));
+  return JSON.parse(parts.join(""));
+}
+
+const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+/** Whether a `plugins` entry of a config file in `folder` names this plugin. */
+function namesThis(entry, folder) {
+  const spec = String(typeof entry === "string" ? entry : (entry?.package ?? ""));
+  if (/^@alexein\/opencode(@.*)?$/.test(spec)) return true;
+  let file = "";
+  if (spec.startsWith("file://")) file = fileURLToPath(spec);
+  else if (spec.startsWith("./") || spec.startsWith("../") || path.isAbsolute(spec)) file = path.resolve(folder, spec);
+  return Boolean(file) && [PLUGIN_DIR, path.join(PLUGIN_DIR, "index.js")].includes(path.resolve(file));
+}
+
+/**
+ * The plugin's options in the person's own config: opencode.json(c) in OpenCode's global config
+ * folder, then the file OPENCODE_CONFIG names, as OpenCode layers them.
+ */
+export function ownOptions(env = process.env) {
+  const folder = path.join(env.XDG_CONFIG_HOME || path.join(env.HOME || os.homedir(), ".config"), "opencode");
+  const files = ["opencode.json", "opencode.jsonc"].map((name) => path.join(folder, name));
+  if (env.OPENCODE_CONFIG) files.push(path.resolve(env.OPENCODE_CONFIG));
+  let options = {};
+  for (const file of files) {
+    let config;
+    try {
+      config = parseJsonc(fs.readFileSync(file, "utf8"));
+    } catch {
+      continue;
+    }
+    for (const entry of Array.isArray(config?.plugins) ? config.plugins : [])
+      if (namesThis(entry, path.dirname(file))) options = (typeof entry === "object" && entry?.options) || {};
+  }
+  return options;
+}
+
 /** What a command's answer carries, so it is shown to the person and never sent to the model. */
 const NOTICE = { source: "alexein", shown: "person" };
 const isNotice = (message) => message?.metadata?.source === NOTICE.source && message.metadata.shown === NOTICE.shown;
@@ -216,8 +288,11 @@ const COMMANDS = [
 
 export async function setup(ctx, { env: started = process.env, node = "node", script = SCRIPT } = {}) {
   const cwd = ctx.location?.directory ?? process.cwd();
-  const settings = settingsOf(ctx.options);
+  const settings = settingsFor(ctx.options, ownOptions(started), started);
   const env = { ...started, ...settings };
+  /** Whether a person's session has started here: until then the memory tools' server, started as
+   *  OpenCode loads the project, opens no browser even when asked. */
+  let sessionStarted = false;
   const runs = (action, payload, budget) => run(action, payload, { env, node, script, budget });
   /** A tool's file as OpenCode resolves it: within the project's folder. */
   const located = ([tool_name, tool_input]) => {
@@ -253,9 +328,9 @@ export async function setup(ctx, { env: started = process.env, node = "node", sc
       editor.set(SERVER, {
         type: "local",
         command: [node, script, "run", HOST, "mcp"],
-        // OpenCode starts it as it loads the project, before any session: the sign-in opens from
-        // a session's first prompt (session-start) instead.
-        environment: { ...settings, ALEXEIN_SIGN_IN: "0" },
+        // OpenCode starts it as it loads the project, before any session: the sign-in opens from a
+        // session's first prompt (session-start) instead, and the server is started again then.
+        environment: sessionStarted ? settings : { ...settings, ALEXEIN_SIGN_IN: "0" },
         codemode: false,
         timeout: { startup: 20000 },
       });
@@ -300,6 +375,11 @@ export async function setup(ctx, { env: started = process.env, node = "node", sc
       const said = String(input.prompt?.text ?? "");
       jobs.push(runs("prompt", { ...base, prompt: said }).then((out) => (state.recall = contextOf(out))));
       await Promise.all(jobs);
+      if (!sessionStarted) {
+        // After session-start, so a sign-in it opened is the one the restarted server waits for.
+        sessionStarted = true;
+        await ctx.mcp.reload?.().catch(() => {});
+      }
     }),
   );
 

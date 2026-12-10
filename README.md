@@ -52,27 +52,37 @@ shell does not reach the plugin. Put the plugin's settings in `opencode.json` (o
 OpenCode picks up a change to `opencode.json` by itself; nothing needs restarting. The settings, each described below:
 `capture`, `session_profile`, `recall_every_prompt`, `ask_catch`, `recall_before_edit`, `sign_in`, `tools_save`,
 `api_url` and `api_key`. Each can also be set as an environment variable (`ALEXEIN_CAPTURE` and so on), which counts
-only if it was set when OpenCode's service started; an option in `opencode.json` wins over it. Keep a key out of a
-project's `opencode.json`, which others may see: put it in `~/.config/opencode/opencode.json`, or as `api_key` in
-`~/.config/alexein/hooks.json`.
+only if it was set when OpenCode's service started; an option in `opencode.json` wins over it.
+
+A project can have an `opencode.json` of its own, and when it lists the plugin, OpenCode gives the plugin that
+project's options instead of yours. So the plugin takes each setting from where it is safe:
+
+- **Your account:** `api_key` and `api_url` (and the address of the Alexein app) come only from your own
+  `~/.config/opencode/opencode.json`, from `~/.config/alexein/hooks.json`, or from the environment. A project's file
+  never chooses whose memory your prompts and sessions go to.
+- **Privacy:** `capture`, `sign_in` and `tools_save` are off wherever one of those, or the project's file, turns
+  them off. A project can turn them off for itself, never back on.
+- **How recall behaves:** `session_profile`, `recall_every_prompt`, `ask_catch` and `recall_before_edit` follow the
+  project's file where it sets them, and yours otherwise.
 
 ## Sign in
 
 The plugin signs in once, for the memory tools and the hooks together. When you send the first message of a session
 while it is not signed in, your browser opens Alexein's sign-in. Sign in (or create a free account at
 [memory.alexein.ai](https://memory.alexein.ai)) and select **Allow**; nothing is copied or pasted. Until then the
-`alexein-ai` server offers one tool, `alexein_sign_in`, which opens the sign-in again; once you allow it, the memory
-tools appear by themselves. `/alexein-sign-in` opens it whenever you like. The same sign-in turns on recall and saving
-your sessions (below), as the sign-in page says; `"capture": false` stops saving sessions, while recall and the memory
-tools keep working. To keep the memory tools read-only (no `memory_add`), set `"tools_save": false`.
+`alexein-ai` server offers one tool, `alexein_sign_in`, which opens the sign-in again once a session has started; once
+you allow it, the memory tools appear by themselves. `/alexein-sign-in` opens it whenever you like. The same sign-in
+turns on recall and saving your sessions (below), as the sign-in page says; `"capture": false` stops saving sessions,
+while recall and the memory tools keep working. To keep the memory tools read-only (no `memory_add`), set
+`"tools_save": false`.
 
 If you leave the sign-in, it opens again at most once a day, three times in all; after **Cancel** it never opens by
-itself again. Where OpenCode's service was started over SSH or in CI, no browser opens: there `/alexein-sign-in`
-shows an address instead. Open it in a browser on any computer, sign in and select **Allow**; the page then shows a
-code, which you give back within 10 minutes with the command the session shows (`echo <the code> | node
-".../alexein_hooks.mjs" run opencode sign-in-code`). If you reach a service started at your desk from elsewhere (over
-SSH, or paired with another device), set `"sign_in": false` so a browser never opens by itself on a screen you are not
-at, and sign in once at the desk with `/alexein-sign-in`, or use a key.
+itself again. Where OpenCode's service was started over SSH or in CI, or with `"sign_in": false`, no browser opens at
+all: there `/alexein-sign-in` and the `alexein_sign_in` tool give an address instead. Open it in a browser on any
+computer, sign in and select **Allow**; the page then shows a code, which you give back within 10 minutes with the
+command the session shows (`echo <the code> | node ".../alexein_hooks.mjs" run opencode sign-in-code`). If you reach a
+service started at your desk from elsewhere (over SSH, or paired with another device), set `"sign_in": false` so a
+browser never opens on a screen you are not at; you then sign in with that address, from any computer.
 
 The key a sign-in makes is a personal key labelled **OpenCode · your computer's name**, listed under **My memory ›
 Personal keys**, and kept in `~/.alexein/hooks/opencode/`, readable only by you. Instead, a key of your own can go in
@@ -111,7 +121,7 @@ Signed in, or with a key:
   removed first. `"capture": false` saves nothing; recall and the memory tools keep working.
 
 `"recall_every_prompt": false` turns off the lookup of later messages and `"ask_catch": false` the check before
-asking. `"sign_in": false` keeps the sign-in from opening on its own.
+asking. `"sign_in": false` never opens a browser: the sign-in gives an address to open instead.
 
 Commands, each answered in the session without a model call. The answer is shown to you only: it is not sent to the
 model with your next message.
@@ -119,7 +129,7 @@ model with your next message.
 - `/alexein-pause`: nothing is recorded or sent, and nothing is recalled, until you resume. The memory tools still
   work.
 - `/alexein-resume`: turns recall and saving back on.
-- `/alexein-sign-in`: opens the browser sign-in now.
+- `/alexein-sign-in`: opens the browser sign-in now (or, where no browser opens, gives its address).
 - `/alexein-status`: whether the plugin is signed in or a key is set, whether recall and saving are on or paused, and
   how many exchanges wait to be sent.
 
