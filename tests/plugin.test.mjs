@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
@@ -17,6 +18,7 @@ import plugin, {
   reasonOf,
   SCRIPT,
   SERVER,
+  settingsOf,
   setup,
   skillInfo,
 } from "../index.js";
@@ -63,6 +65,8 @@ describe("what it adds", () => {
     assert.deepEqual(oc.mcp.get(SERVER), {
       type: "local",
       command: ["node", SCRIPT, "run", HOST, "mcp"],
+      // OpenCode starts it when it loads the project: it never opens the sign-in by itself.
+      environment: { ALEXEIN_SIGN_IN: "0" },
       codemode: false,
       timeout: { startup: 20000 },
     });
@@ -85,7 +89,22 @@ describe("what it adds", () => {
     await oc.commands.find((c) => c.name === "alexein-status").execute({ sessionID: "s1" });
     assert.equal(oc.synthetic.length, 1);
     assert.match(oc.synthetic[0].text, /Alexein for OpenCode/);
+    // Shown in the transcript in full, where OpenCode shows a synthetic message's description.
+    assert.equal(oc.synthetic[0].description, oc.synthetic[0].text);
     assert.equal(oc.synthetic[0].resume, false);
+  });
+
+  it("keeps the commands' answers from the model: they are for the person", async () => {
+    await oc.commands.find((c) => c.name === "alexein-status").execute({ sessionID: "s1" });
+    const [answer] = oc.synthetic;
+    // As OpenCode builds a request: each message carries its stored message's metadata.
+    const asked = { role: "user", content: "Which database do the invoices use?" };
+    const told = { role: "user", content: answer.text, metadata: answer.metadata };
+    for (const hook of ["context", "compaction", "generate", "title"]) {
+      const request = { sessionID: "s1", system: [], messages: [told, asked], options: {}, tools: {} };
+      await oc.hooks[`session.${hook}`](request);
+      assert.deepEqual(request.messages, [asked], hook);
+    }
   });
 
   it("registers its hooks, and disposes of them when unloaded", async () => {
@@ -93,13 +112,15 @@ describe("what it adds", () => {
       "session.compaction",
       "session.context",
       "session.experimental.idle",
+      "session.generate",
       "session.prompt",
+      "session.title",
       "tool.execute.after",
       "tool.execute.before",
     ]);
     await cleanup();
     cleanup = null;
-    assert.equal(oc.disposed.length, 9);
+    assert.equal(oc.disposed.length, 11);
   });
 });
 
@@ -399,6 +420,115 @@ describe("signed out", () => {
   });
 });
 
+describe("settings in opencode.json", () => {
+  // OpenCode runs plugins in its background service, which keeps the environment it was started
+  // with: a variable set in the person's shell later never reaches it. The plugin's options do.
+  const reads = () => api.routes().filter((route) => route !== "GET /v1/me");
+
+  it("are the plugin's options, over the environment the service started with", async () => {
+    api = await fakeApi();
+    world = scratch(api);
+    world.env.ALEXEIN_SESSION_PROFILE = "1";
+    await load({ options: { session_profile: false, ALEXEIN_RECALL_EVERY_PROMPT: 0, capture: "false" } });
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+    const later = "And which schema holds the refunds table?";
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: later } });
+    await oc.emit({ type: "session.text.ended", data: { sessionID: "s1", text: "Done." } });
+    await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
+    await oc.hooks["session.compaction"]({ sessionID: "s1", system: [], messages: [], options: {}, tools: {} });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // No profile, the later prompt not looked up, and nothing saved: only the first prompt's search.
+    assert.deepEqual(reads(), ["POST /v2/memory/search"]);
+  });
+
+  it("reach the memory tools' server too", async () => {
+    api = await fakeApi();
+    world = scratch(api);
+    await load({ options: { tools_save: false, api_url: "http://127.0.0.1:9", unset: null, nested: { a: 1 } } });
+    assert.deepEqual(oc.mcp.get(SERVER).environment, {
+      ALEXEIN_TOOLS_SAVE: "false",
+      ALEXEIN_API_URL: "http://127.0.0.1:9",
+      ALEXEIN_SIGN_IN: "0",
+    });
+  });
+
+  it("turn on the search before a file's first edit", async () => {
+    api = await fakeApi({ "POST /v2/memory/search": [[200, { query: "q", memories: [], notes: [] }], [200, SEARCH]] });
+    world = scratch(api);
+    await load({ options: { recall_before_edit: true } });
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+    const input = { path: "/work/billing/invoices.py", newString: "x" };
+    const edit = { sessionID: "s1", tool: "edit", codemode: false, input };
+    await assert.rejects(oc.hooks["tool.execute.before"](edit), (failed) => failed.message.startsWith(HELD));
+  });
+});
+
+describe("the browser sign-in", () => {
+  // A person at this computer (no CI, no SSH), signed out, and no `open` to start a browser with, so
+  // a sign-in that starts ends at once: where it started is in sign-in.json.
+  let bare;
+  const attended = () => {
+    const env = { ...world.env, PATH: bare, DISPLAY: ":0" };
+    delete env.CI;
+    delete env.ALEXEIN_SIGN_IN;
+    return env;
+  };
+  const started = () => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(world.data, "sign-in.json"), "utf8"));
+    } catch {
+      return null;
+    }
+  };
+
+  beforeEach(async () => {
+    api = await fakeApi();
+    world = scratch(api, { key: false });
+    bare = fs.mkdtempSync(path.join(os.tmpdir(), "alexein-opencode-bin-"));
+  });
+  afterEach(() => fs.rmSync(bare, { recursive: true, force: true }));
+
+  it("does not open when OpenCode loads the project and starts the memory tools", async () => {
+    const env = attended();
+    oc = fakeContext("/work/billing");
+    cleanup = await setup(oc.ctx, { env, node: process.execPath });
+    const server = oc.mcp.get(SERVER);
+    // As OpenCode starts a local server: its own environment, and the server's on top.
+    const child = spawn(server.command[0], server.command.slice(1), { env: { ...env, ...server.environment } });
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    const init = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } };
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: init }) + "\n");
+    assert.ok(await until(() => out.includes('"id":1'), 15000));
+    child.kill();
+    assert.equal(started(), null);
+  });
+
+  it("opens when a session's first prompt comes, signed out, with a person there", async () => {
+    oc = fakeContext("/work/billing");
+    cleanup = await setup(oc.ctx, { env: attended(), node: process.execPath });
+    assert.equal(started(), null);
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
+    assert.equal(started()?.by, "session start");
+  });
+
+  it("never opens in CI or over SSH, or when the options say not to; the command gives an address", async () => {
+    for (const [more, options] of [[{ CI: "1" }, {}], [{ SSH_CONNECTION: "1 2 3 4" }, {}], [{}, { sign_in: false }]]) {
+      oc = fakeContext("/work/billing", { options });
+      cleanup = await setup(oc.ctx, { env: { ...attended(), ...more }, node: process.execPath });
+      await oc.hooks["session.prompt"]({ sessionID: `s-${Object.keys(more)[0]}`, prompt: { text: QUESTION } });
+      assert.equal(started(), null, JSON.stringify([more, options]));
+      await cleanup();
+      cleanup = null;
+    }
+    oc = fakeContext("/work/billing");
+    cleanup = await setup(oc.ctx, { env: { ...attended(), CI: "1" }, node: process.execPath });
+    await oc.commands.find((c) => c.name === "alexein-sign-in").execute({ sessionID: "s1" });
+    assert.match(oc.synthetic[0].text, /^No browser can open here\. To sign in OpenCode/);
+    assert.equal(started()?.by, "asked, to paste");
+  });
+});
+
 describe("pieces", () => {
   it("reads the files an edit writes, and only the text it writes", () => {
     assert.deepEqual(editsOf("edit", { path: "a.py", oldString: "old", newString: "new" }), [
@@ -430,6 +560,26 @@ describe("pieces", () => {
     ]);
     assert.deepEqual(editsOf("read", { path: "a.py" }), []);
     assert.deepEqual(editsOf("shell", { command: "ls" }), []);
+  });
+
+  it("reads the plugin's options as the script's settings", () => {
+    assert.deepEqual(
+      settingsOf({
+        capture: false,
+        "session-profile": 0,
+        ALEXEIN_RECALL_BEFORE_EDIT: true,
+        api_key: "k",
+        none: null,
+        list: [1],
+      }),
+      {
+        ALEXEIN_CAPTURE: "false",
+        ALEXEIN_SESSION_PROFILE: "0",
+        ALEXEIN_RECALL_BEFORE_EDIT: "true",
+        ALEXEIN_API_KEY: "k",
+      },
+    );
+    assert.deepEqual(settingsOf(undefined), {});
   });
 
   it("names OpenCode's tools as Claude Code's", () => {

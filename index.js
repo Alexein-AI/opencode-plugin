@@ -21,6 +21,12 @@
 // It also adds the memory tools, as the script's own MCP server on the same sign-in, and the
 // memory skill. Every hook fails closed and silent: a session never waits on Alexein for longer
 // than the script's own budgets, and never stops on it.
+//
+// OpenCode runs plugins in its background service, which keeps the environment it was started
+// with, so the settings the script reads from its environment come from the plugin's options in
+// opencode.json (`settingsOf`), over that environment. The browser sign-in opens only from a
+// session's first prompt: the memory tools' server, which OpenCode starts when it loads a project,
+// never opens it by itself.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -167,10 +173,40 @@ export function skillInfo(file = SKILL) {
   return { id: SKILL_ID, name: SKILL_ID, description, path: file, content: (found ? found[2] : text).trim() };
 }
 
+/**
+ * The plugin's options (its entry in opencode.json's `plugins`) as the script's settings: each key a
+ * setting's name, with or without `ALEXEIN_` (`capture`, `session_profile`, `ALEXEIN_API_KEY`),
+ * each value a string, number or boolean.
+ */
+export function settingsOf(options) {
+  const settings = {};
+  for (const [key, value] of Object.entries(options && typeof options === "object" ? options : {})) {
+    if (!["string", "number", "boolean"].includes(typeof value)) continue;
+    const name = key.trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^ALEXEIN_/, "");
+    if (name) settings[`ALEXEIN_${name}`] = String(value);
+  }
+  return settings;
+}
+
+/** What a command's answer carries, so it is shown to the person and never sent to the model. */
+const NOTICE = { source: "alexein", shown: "person" };
+const isNotice = (message) => message?.metadata?.source === NOTICE.source && message.metadata.shown === NOTICE.shown;
+
+/** A request's messages without the commands' answers. */
+function withoutNotices(request) {
+  const messages = request?.messages;
+  if (!Array.isArray(messages)) return;
+  for (let at = messages.length - 1; at >= 0; at--) if (isNotice(messages[at])) messages.splice(at, 1);
+}
+
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const mentionsAlexein = (name) => /alexein/i.test(name);
 
-/** The commands, each one of the script's: what it printed is put in the session, with no model call. */
+/**
+ * The commands, each one of the script's: what it printed is shown in the session, with no model
+ * call. It is a synthetic message, which OpenCode shows by its description and would send to the
+ * model with the next prompt; its NOTICE keeps it out of every request.
+ */
 const COMMANDS = [
   ["alexein-sign-in", "sign-in", "Sign Alexein in through your browser: the memory tools, recall and saving sessions."],
   ["alexein-status", "status", "Whether Alexein is signed in, and whether recall and saving are on or paused."],
@@ -178,8 +214,10 @@ const COMMANDS = [
   ["alexein-resume", "resume", "Resume Alexein's recall and saving after a pause."],
 ];
 
-export async function setup(ctx, { env = process.env, node = "node", script = SCRIPT } = {}) {
+export async function setup(ctx, { env: started = process.env, node = "node", script = SCRIPT } = {}) {
   const cwd = ctx.location?.directory ?? process.cwd();
+  const settings = settingsOf(ctx.options);
+  const env = { ...started, ...settings };
   const runs = (action, payload, budget) => run(action, payload, { env, node, script, budget });
   /** A tool's file as OpenCode resolves it: within the project's folder. */
   const located = ([tool_name, tool_input]) => {
@@ -215,6 +253,9 @@ export async function setup(ctx, { env = process.env, node = "node", script = SC
       editor.set(SERVER, {
         type: "local",
         command: [node, script, "run", HOST, "mcp"],
+        // OpenCode starts it as it loads the project, before any session: the sign-in opens from
+        // a session's first prompt (session-start) instead.
+        environment: { ...settings, ALEXEIN_SIGN_IN: "0" },
         codemode: false,
         timeout: { startup: 20000 },
       });
@@ -234,7 +275,7 @@ export async function setup(ctx, { env = process.env, node = "node", script = SC
           execute: async ({ sessionID }) => {
             const said = await runs(action, {}, COMMAND_BUDGET);
             if (!said) return;
-            await ctx.session.synthetic({ sessionID, text: said, description: "Alexein", resume: false });
+            await ctx.session.synthetic({ sessionID, text: said, description: said, metadata: NOTICE, resume: false });
           },
         });
       }
@@ -264,6 +305,7 @@ export async function setup(ctx, { env = process.env, node = "node", script = SC
 
   await keep(
     ctx.session.hook("context", (input) => {
+      withoutNotices(input);
       const state = sessions.get(ours(input.sessionID));
       if (!state) return;
       for (const text of [state.start, state.recall]) if (text) input.system.push({ type: "text", text });
@@ -316,8 +358,11 @@ export async function setup(ctx, { env = process.env, node = "node", script = SC
     }),
   );
 
+  for (const hook of ["generate", "title"]) await keep(ctx.session.hook(hook, withoutNotices));
+
   await keep(
     ctx.session.hook("compaction", async (input) => {
+      withoutNotices(input);
       const sid = ours(input.sessionID);
       if (sid && sessions.has(sid)) await runs("flush", { session_id: sid, cwd });
     }),

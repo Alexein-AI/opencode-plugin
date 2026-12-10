@@ -94,11 +94,12 @@ export async function until(check, ms = 8000) {
 }
 
 /**
- * OpenCode's plugin context as far as this plugin uses it: transforms that run at once on editors
+ * OpenCode's plugin context as far as this plugin uses it: the plugin's options from opencode.json,
+ * transforms that run at once on editors
  * the test can read, hooks kept by name for the test to call, an event stream the test pushes to,
  * and synthetic messages kept.
  */
-export function fakeContext(directory, { servers = {} } = {}) {
+export function fakeContext(directory, { servers = {}, options = {} } = {}) {
   const hooks = {};
   const mcp = new Map(Object.entries(servers));
   const skills = new Map();
@@ -111,6 +112,7 @@ export function fakeContext(directory, { servers = {} } = {}) {
   const registration = (name) => ({ dispose: async () => disposed.push(name) });
   const ctx = {
     location: { directory },
+    options,
     mcp: {
       transform: async (edit) => {
         edit({
