@@ -21,9 +21,18 @@
 // It also adds the memory tools, as the script's own MCP server on the same sign-in, and the
 // memory skill. Every hook fails closed and silent: a session never waits on Alexein for longer
 // than the script's own budgets, and never stops on it.
+//
+// OpenCode runs plugins in its background service, which keeps the environment it was started
+// with, so the settings the script reads from its environment come from the plugin's options in
+// opencode.json (`settingsFor`), over that environment. A project's opencode.json can replace the
+// person's options, so what chooses the account comes from their own file only, and a privacy
+// switch turned off anywhere stays off. The browser sign-in opens only from a session's first
+// prompt: the memory tools' server, which OpenCode starts when it loads a project, may open it
+// (when asked) only once a session has started.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -167,10 +176,109 @@ export function skillInfo(file = SKILL) {
   return { id: SKILL_ID, name: SKILL_ID, description, path: file, content: (found ? found[2] : text).trim() };
 }
 
+/**
+ * The plugin's options (its entry in opencode.json's `plugins`) as the script's settings: each key a
+ * setting's name, with or without `ALEXEIN_` (`capture`, `session_profile`, `ALEXEIN_API_KEY`),
+ * each value a string, number or boolean.
+ */
+export function settingsOf(options) {
+  const settings = {};
+  for (const [key, value] of Object.entries(options && typeof options === "object" ? options : {})) {
+    if (!["string", "number", "boolean"].includes(typeof value)) continue;
+    const name = key.trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^ALEXEIN_/, "");
+    if (name) settings[`ALEXEIN_${name}`] = String(value);
+  }
+  return settings;
+}
+
+/** The settings a project's opencode.json may set; the privacy switches, which it may only turn off. */
+const PROJECT_SETTINGS = new Set([
+  "ALEXEIN_SESSION_PROFILE",
+  "ALEXEIN_RECALL_EVERY_PROMPT",
+  "ALEXEIN_ASK_CATCH",
+  "ALEXEIN_RECALL_BEFORE_EDIT",
+]);
+const PRIVATE_SETTINGS = ["ALEXEIN_CAPTURE", "ALEXEIN_SIGN_IN", "ALEXEIN_TOOLS_SAVE"];
+const isOff = (value) => ["false", "0", "no", "off"].includes(String(value ?? "").trim().toLowerCase());
+
+/**
+ * The script's settings from the options OpenCode gives the plugin (`given`, which a project's
+ * opencode.json replaces whole when it lists the plugin) and the person's own (`own`, from their
+ * global opencode.json): the account, the API and the rest from their own only; from a project,
+ * only how recall behaves; and each privacy switch off where any of these or the environment
+ * (`env`) turns it off.
+ */
+export function settingsFor(given, own, env = {}) {
+  const project = settingsOf(given);
+  const mine = settingsOf(own);
+  const settings = { ...mine };
+  for (const [name, value] of Object.entries(project)) if (PROJECT_SETTINGS.has(name)) settings[name] = value;
+  for (const name of PRIVATE_SETTINGS) if ([env[name], mine[name], project[name]].some(isOff)) settings[name] = "false";
+  return settings;
+}
+
+/** JSON with comments and trailing commas, as OpenCode reads opencode.jsonc. */
+export function parseJsonc(text) {
+  const STRING = /("(?:[^"\\]|\\.)*")/;
+  // Comments go, each string kept as it is (a `//` within one stays); then a comma left before } or ].
+  const plain = text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (found, string) => string ?? " ");
+  const parts = plain.split(STRING).map((part, at) => (at % 2 ? part : part.replace(/,(\s*[}\]])/g, "$1")));
+  return JSON.parse(parts.join(""));
+}
+
+const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+/** Whether a `plugins` entry of a config file in `folder` names this plugin. */
+function namesThis(entry, folder) {
+  const spec = String(typeof entry === "string" ? entry : (entry?.package ?? ""));
+  if (/^@alexein\/opencode(@.*)?$/.test(spec)) return true;
+  let file = "";
+  if (spec.startsWith("file://")) file = fileURLToPath(spec);
+  else if (spec.startsWith("./") || spec.startsWith("../") || path.isAbsolute(spec)) file = path.resolve(folder, spec);
+  return Boolean(file) && [PLUGIN_DIR, path.join(PLUGIN_DIR, "index.js")].includes(path.resolve(file));
+}
+
+/**
+ * The plugin's options in the person's own config: opencode.json(c) in OpenCode's global config
+ * folder, then the file OPENCODE_CONFIG names, as OpenCode layers them.
+ */
+export function ownOptions(env = process.env) {
+  const folder = path.join(env.XDG_CONFIG_HOME || path.join(env.HOME || os.homedir(), ".config"), "opencode");
+  const files = ["opencode.json", "opencode.jsonc"].map((name) => path.join(folder, name));
+  if (env.OPENCODE_CONFIG) files.push(path.resolve(env.OPENCODE_CONFIG));
+  let options = {};
+  for (const file of files) {
+    let config;
+    try {
+      config = parseJsonc(fs.readFileSync(file, "utf8"));
+    } catch {
+      continue;
+    }
+    for (const entry of Array.isArray(config?.plugins) ? config.plugins : [])
+      if (namesThis(entry, path.dirname(file))) options = (typeof entry === "object" && entry?.options) || {};
+  }
+  return options;
+}
+
+/** What a command's answer carries, so it is shown to the person and never sent to the model. */
+const NOTICE = { source: "alexein", shown: "person" };
+const isNotice = (message) => message?.metadata?.source === NOTICE.source && message.metadata.shown === NOTICE.shown;
+
+/** A request's messages without the commands' answers. */
+function withoutNotices(request) {
+  const messages = request?.messages;
+  if (!Array.isArray(messages)) return;
+  for (let at = messages.length - 1; at >= 0; at--) if (isNotice(messages[at])) messages.splice(at, 1);
+}
+
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const mentionsAlexein = (name) => /alexein/i.test(name);
 
-/** The commands, each one of the script's: what it printed is put in the session, with no model call. */
+/**
+ * The commands, each one of the script's: what it printed is shown in the session, with no model
+ * call. It is a synthetic message, which OpenCode shows by its description and would send to the
+ * model with the next prompt; its NOTICE keeps it out of every request.
+ */
 const COMMANDS = [
   ["alexein-sign-in", "sign-in", "Sign Alexein in through your browser: the memory tools, recall and saving sessions."],
   ["alexein-status", "status", "Whether Alexein is signed in, and whether recall and saving are on or paused."],
@@ -178,8 +286,13 @@ const COMMANDS = [
   ["alexein-resume", "resume", "Resume Alexein's recall and saving after a pause."],
 ];
 
-export async function setup(ctx, { env = process.env, node = "node", script = SCRIPT } = {}) {
+export async function setup(ctx, { env: started = process.env, node = "node", script = SCRIPT } = {}) {
   const cwd = ctx.location?.directory ?? process.cwd();
+  const settings = settingsFor(ctx.options, ownOptions(started), started);
+  const env = { ...started, ...settings };
+  /** Whether a person's session has started here: until then the memory tools' server, started as
+   *  OpenCode loads the project, opens no browser even when asked. */
+  let sessionStarted = false;
   const runs = (action, payload, budget) => run(action, payload, { env, node, script, budget });
   /** A tool's file as OpenCode resolves it: within the project's folder. */
   const located = ([tool_name, tool_input]) => {
@@ -215,6 +328,9 @@ export async function setup(ctx, { env = process.env, node = "node", script = SC
       editor.set(SERVER, {
         type: "local",
         command: [node, script, "run", HOST, "mcp"],
+        // OpenCode starts it as it loads the project, before any session: the sign-in opens from a
+        // session's first prompt (session-start) instead, and the server is started again then.
+        environment: sessionStarted ? settings : { ...settings, ALEXEIN_SIGN_IN: "0" },
         codemode: false,
         timeout: { startup: 20000 },
       });
@@ -234,7 +350,7 @@ export async function setup(ctx, { env = process.env, node = "node", script = SC
           execute: async ({ sessionID }) => {
             const said = await runs(action, {}, COMMAND_BUDGET);
             if (!said) return;
-            await ctx.session.synthetic({ sessionID, text: said, description: "Alexein", resume: false });
+            await ctx.session.synthetic({ sessionID, text: said, description: said, metadata: NOTICE, resume: false });
           },
         });
       }
@@ -259,11 +375,17 @@ export async function setup(ctx, { env = process.env, node = "node", script = SC
       const said = String(input.prompt?.text ?? "");
       jobs.push(runs("prompt", { ...base, prompt: said }).then((out) => (state.recall = contextOf(out))));
       await Promise.all(jobs);
+      if (!sessionStarted) {
+        // After session-start, so a sign-in it opened is the one the restarted server waits for.
+        sessionStarted = true;
+        await ctx.mcp.reload?.().catch(() => {});
+      }
     }),
   );
 
   await keep(
     ctx.session.hook("context", (input) => {
+      withoutNotices(input);
       const state = sessions.get(ours(input.sessionID));
       if (!state) return;
       for (const text of [state.start, state.recall]) if (text) input.system.push({ type: "text", text });
@@ -316,8 +438,11 @@ export async function setup(ctx, { env = process.env, node = "node", script = SC
     }),
   );
 
+  for (const hook of ["generate", "title"]) await keep(ctx.session.hook(hook, withoutNotices));
+
   await keep(
     ctx.session.hook("compaction", async (input) => {
+      withoutNotices(input);
       const sid = ours(input.sessionID);
       if (sid && sessions.has(sid)) await runs("flush", { session_id: sid, cwd });
     }),
