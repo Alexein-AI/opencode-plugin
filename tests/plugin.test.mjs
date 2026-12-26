@@ -167,6 +167,7 @@ describe("a session", () => {
     assert.match(recall, /Prefers tabs over spaces\./);
     const search = api.requests.find((r) => r.route === "POST /v2/memory/search");
     assert.equal(search.body.query, QUESTION);
+    assert.equal(search.body.check, undefined); // unchecked, the default: quick and free
     assert.equal(search.headers.authorization, `Bearer ${KEY}`);
     assert.equal(search.headers["x-alexein-user"], "me");
     assert.match(search.headers["user-agent"], /^alexein-opencode\//);
