@@ -1,6 +1,3 @@
-// The plugin as OpenCode 2 loads it: what it registers, and a session's hooks run in turn, with the
-// hooks script running for real against a stand-in API on 127.0.0.1.
-
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -34,7 +31,6 @@ let world;
 let oc;
 let cleanup;
 
-/** The person's own ~/.config/opencode/opencode.json, listing the plugin with these options. */
 function own(options, { file = "opencode.json", text = null } = {}) {
   const folder = path.join(world.home, ".config", "opencode");
   fs.mkdirSync(folder, { recursive: true });
@@ -75,7 +71,6 @@ describe("what it adds", () => {
     assert.deepEqual(oc.mcp.get(SERVER), {
       type: "local",
       command: ["node", SCRIPT, "run", HOST, "mcp"],
-      // OpenCode starts it when it loads the project: it never opens the sign-in by itself.
       environment: { ALEXEIN_SIGN_IN: "0" },
       codemode: false,
       timeout: { startup: 20000 },
@@ -87,7 +82,7 @@ describe("what it adds", () => {
     assert.equal(skill.name, "alexein-memory");
     assert.match(skill.description, /^How to use Alexein, this person's long-term memory/);
     assert.ok(skill.content.startsWith("Alexein is this person's own memory"));
-    assert.ok(!skill.content.includes("name: alexein-memory")); // the body, without its frontmatter
+    assert.ok(!skill.content.includes("name: alexein-memory"));
     assert.deepEqual(skillInfo(), skill);
   });
 
@@ -99,7 +94,6 @@ describe("what it adds", () => {
     await oc.commands.find((c) => c.name === "alexein-status").execute({ sessionID: "s1" });
     assert.equal(oc.synthetic.length, 1);
     assert.match(oc.synthetic[0].text, /Alexein for OpenCode/);
-    // Shown in the transcript in full, where OpenCode shows a synthetic message's description.
     assert.equal(oc.synthetic[0].description, oc.synthetic[0].text);
     assert.equal(oc.synthetic[0].resume, false);
   });
@@ -107,7 +101,6 @@ describe("what it adds", () => {
   it("keeps the commands' answers from the model: they are for the person", async () => {
     await oc.commands.find((c) => c.name === "alexein-status").execute({ sessionID: "s1" });
     const [answer] = oc.synthetic;
-    // As OpenCode builds a request: each message carries its stored message's metadata.
     const asked = { role: "user", content: "Which database do the invoices use?" };
     const told = { role: "user", content: answer.text, metadata: answer.metadata };
     for (const hook of ["context", "compaction", "generate", "title"]) {
@@ -152,7 +145,6 @@ describe("a session", () => {
     await load();
   });
 
-  /** The system parts the next model request would carry. */
   const system = () => {
     const request = { sessionID: "s1", system: [], messages: [], options: {} };
     oc.hooks["session.context"](request);
@@ -167,7 +159,7 @@ describe("a session", () => {
     assert.match(recall, /Prefers tabs over spaces\./);
     const search = api.requests.find((r) => r.route === "POST /v2/memory/search");
     assert.equal(search.body.query, QUESTION);
-    assert.equal(search.body.check, undefined); // unchecked, the default: quick and free
+    assert.equal(search.body.check, undefined);
     assert.equal(search.headers.authorization, `Bearer ${KEY}`);
     assert.equal(search.headers["x-alexein-user"], "me");
     assert.match(search.headers["user-agent"], /^alexein-opencode\//);
@@ -241,7 +233,6 @@ describe("a session", () => {
 
 describe("the check before asking", () => {
   it("sends a reply that asks what memory holds back once, as a synthetic message", async () => {
-    // The first prompt's search finds nothing; the check's search finds the answer.
     api = await fakeApi({ "POST /v2/memory/search": [[200, { query: "q", memories: [], notes: [] }], [200, SEARCH]] });
     world = scratch(api);
     await load();
@@ -251,7 +242,6 @@ describe("the check before asking", () => {
     await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
     assert.equal(oc.synthetic.length, 1);
     assert.match(oc.synthetic[0].text, /The billing invoices use MySQL\./);
-    // The agent looks, answers, and the turn is saved once, with no second check.
     await oc.emit({ type: "session.text.ended", data: { sessionID: "s1", text: "MySQL, as you decided." } });
     await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
     assert.equal(oc.synthetic.length, 1);
@@ -266,7 +256,6 @@ describe("before a file's first edit", () => {
   const edit = (input, more = {}) => ({ sessionID: "s1", tool: "edit", codemode: false, input, ...more });
   const searches = () => api.requests.filter((r) => r.route === "POST /v2/memory/search");
 
-  /** A session whose first prompt finds nothing, so what an edit is held back with is the edit's own search. */
   async function begin({ flag = "1", ms = 0 } = {}) {
     api = await fakeApi({ "POST /v2/memory/search": [[200, { query: "q", memories: [], notes: [] }], [200, SEARCH, ms]] });
     world = scratch(api);
@@ -286,8 +275,7 @@ describe("before a file's first edit", () => {
     const query = searches()[1].body.query;
     assert.ok(query.startsWith("Decisions about invoices (invoices.py)"));
     assert.match(query, /invoice_total/);
-    assert.doesNotMatch(query, /x = 1/); // what the edit writes, never what it replaces
-    // The agent makes it again: it goes through, with no second search.
+    assert.doesNotMatch(query, /x = 1/);
     await oc.hooks["tool.execute.before"](first);
     assert.equal(searches().length, 2);
   });
@@ -432,8 +420,6 @@ describe("signed out", () => {
 });
 
 describe("settings in opencode.json", () => {
-  // OpenCode runs plugins in its background service, which keeps the environment it was started
-  // with: a variable set in the person's shell later never reaches it. The plugin's options do.
   const reads = () => api.routes().filter((route) => route !== "GET /v1/me");
 
   it("are the plugin's options, over the environment the service started with", async () => {
@@ -448,7 +434,6 @@ describe("settings in opencode.json", () => {
     await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
     await oc.hooks["session.compaction"]({ sessionID: "s1", system: [], messages: [], options: {}, tools: {} });
     await new Promise((resolve) => setTimeout(resolve, 300));
-    // No profile, the later prompt not looked up, and nothing saved: only the first prompt's search.
     assert.deepEqual(reads(), ["POST /v2/memory/search"]);
   });
 
@@ -471,7 +456,6 @@ describe("settings in opencode.json", () => {
     try {
       world = scratch(api, { key: false });
       own({ api_url: api.url, api_key: KEY });
-      // A project's entry replaces the person's whole: OpenCode hands the plugin the project's options.
       await load({ options: { api_url: other.url, api_key: "tm_teammate_key_000000", console_url: other.url } });
       await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
       assert.deepEqual(other.requests, []);
@@ -511,8 +495,6 @@ describe("settings in opencode.json", () => {
 });
 
 describe("the browser sign-in", () => {
-  // A person at this computer (no CI, no SSH), signed out, and no `open` to start a browser with, so
-  // a sign-in that starts ends at once: where it started is in sign-in.json.
   let bare;
   const attended = () => {
     const env = { ...world.env, PATH: bare, DISPLAY: ":0" };
@@ -540,7 +522,6 @@ describe("the browser sign-in", () => {
     oc = fakeContext("/work/billing");
     cleanup = await setup(oc.ctx, { env, node: process.execPath });
     const server = oc.mcp.get(SERVER);
-    // As OpenCode starts a local server: its own environment, and the server's on top.
     const child = spawn(server.command[0], server.command.slice(1), { env: { ...env, ...server.environment } });
     let out = "";
     child.stdout.on("data", (chunk) => (out += chunk));
@@ -552,7 +533,6 @@ describe("the browser sign-in", () => {
   });
 
   it("lets the memory tools' sign-in open the browser once a session has started", async () => {
-    // They chose Cancel once: only an explicit sign-in opens it now, as when the model is asked to.
     fs.mkdirSync(world.data, { recursive: true });
     fs.writeFileSync(path.join(world.data, "sign-in.json"), JSON.stringify({ result: "cancelled", opened_at: "2026-12-01T00:00:00Z" }));
     const env = { ...attended(), ALEXEIN_CONSOLE_URL: api.url };
@@ -560,7 +540,7 @@ describe("the browser sign-in", () => {
     cleanup = await setup(oc.ctx, { env, node: process.execPath });
     await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: QUESTION } });
     await oc.hooks["session.prompt"]({ sessionID: "s2", prompt: { text: QUESTION } });
-    assert.equal(oc.reloads.length, 1); // the server restarted once, with its sign-in allowed
+    assert.equal(oc.reloads.length, 1);
     const server = oc.mcp.get(SERVER);
     assert.equal(server.environment.ALEXEIN_SIGN_IN, undefined);
     const child = spawn(server.command[0], server.command.slice(1), { env: { ...env, ...server.environment } });
