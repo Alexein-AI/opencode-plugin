@@ -1,7 +1,3 @@
-// What the tests share: a stand-in for Alexein's API on 127.0.0.1 that keeps each request and
-// answers by route, and a scratch home for the hooks script's state. The script runs for real, as
-// OpenCode runs it; nothing beyond this computer is reached, and no browser is ever opened.
-
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -19,11 +15,6 @@ export const SEARCH = {
 };
 export const PROFILE = { text: "How they asked to be helped:\n- Short answers, no preamble." };
 
-/**
- * The stand-in API. `answers` maps "METHOD /path" to a list of [status, body, ms] given in turn (the
- * last one again once the list runs out), each `ms` late; unknown routes answer 404. A personal key,
- * by default.
- */
 export async function fakeApi(answers = {}) {
   const routes = {
     "GET /v1/me": [[200, { kind: "key", org: "o", project: "_abcdefghij" }]],
@@ -60,8 +51,6 @@ export async function fakeApi(answers = {}) {
   return api;
 }
 
-/** A scratch home, and the environment the script runs in: the key in ALEXEIN_API_KEY unless
- *  `key` is false, the stand-in's address, and never a browser sign-in. */
 export function scratch(api, { key = true } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "alexein-opencode-"));
   const env = {
@@ -83,7 +72,6 @@ export function scratch(api, { key = true } = {}) {
   };
 }
 
-/** Waits until `check()` is true, for at most `ms`. */
 export async function until(check, ms = 8000) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -93,12 +81,6 @@ export async function until(check, ms = 8000) {
   return false;
 }
 
-/**
- * OpenCode's plugin context as far as this plugin uses it: the plugin's options from opencode.json,
- * transforms that run at once on editors
- * the test can read, hooks kept by name for the test to call, an event stream the test pushes to,
- * and synthetic messages kept.
- */
 export function fakeContext(directory, { servers = {}, options = {} } = {}) {
   const hooks = {};
   const mcp = new Map(Object.entries(servers));
@@ -129,7 +111,6 @@ export function fakeContext(directory, { servers = {}, options = {} } = {}) {
         runMcp(edit);
         return registration("mcp");
       },
-      // As OpenCode reloads: the configured servers again, and every transform run on them.
       reload: async () => {
         reloads.push(Date.now());
         mcp.clear();
@@ -192,7 +173,6 @@ export function fakeContext(directory, { servers = {}, options = {} } = {}) {
     commands,
     synthetic,
     disposed,
-    /** An event on the stream, given time to be read. */
     emit: async (event) => {
       queued.push(event);
       waiting.splice(0).forEach((wake) => wake());
