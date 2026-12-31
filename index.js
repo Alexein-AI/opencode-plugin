@@ -13,6 +13,8 @@ const SKILL_ID = "alexein-memory";
 const BUDGET = { "session-start": 10, prompt: 10, "pre-tool": 5, stop: 10, tool: 5, "tool-failed": 5, flush: 5 };
 const COMMAND_BUDGET = 15;
 const REPLY_WAIT = 500;
+const REOPEN_FIRST = 250;
+const REOPEN_LAST = 30_000;
 export const PATCH_FILES = 3;
 
 export function asClaudeTool(name, input) {
@@ -199,6 +201,17 @@ function withoutNotices(request) {
 }
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const pause = (ms, signal) =>
+  new Promise((done) => {
+    if (signal.aborted) return done();
+    const wake = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", wake);
+      done();
+    };
+    const timer = setTimeout(wake, ms);
+    signal.addEventListener("abort", wake);
+  });
 const mentionsAlexein = (name) => /alexein/i.test(name);
 
 const COMMANDS = [
@@ -356,23 +369,32 @@ export async function setup(ctx, { env: started = process.env, node = "node", sc
   );
 
   const stream = new AbortController();
-  const watching = (async () => {
-    try {
-      const events = ctx.event.subscribe({
-        types: ["session.created", "session.text.ended", "session.deleted"],
-        signal: stream.signal,
-      });
-      for await (const event of events) {
-        const data = event?.data ?? {};
-        const sid = String(data.sessionID ?? "");
-        if (event.type === "session.created" && data.parentID) children.add(sid);
-        else if (event.type === "session.text.ended" && sessions.has(sid)) sessions.get(sid).reply = String(data.text ?? "");
-        else if (event.type === "session.deleted" && sessions.has(sid)) {
-          sessions.delete(sid);
-          await runs("flush", { session_id: sid, cwd });
-        }
+  let reopenIn = REOPEN_FIRST;
+  const watch = async () => {
+    const events = ctx.event.subscribe({
+      types: ["session.created", "session.text.ended", "session.deleted"],
+      signal: stream.signal,
+    });
+    for await (const event of events) {
+      reopenIn = REOPEN_FIRST;
+      const data = event?.data ?? {};
+      const sid = String(data.sessionID ?? "");
+      if (event.type === "session.created" && data.parentID) children.add(sid);
+      else if (event.type === "session.text.ended" && sessions.has(sid)) sessions.get(sid).reply = String(data.text ?? "");
+      else if (event.type === "session.deleted" && sessions.has(sid)) {
+        sessions.delete(sid);
+        await runs("flush", { session_id: sid, cwd });
       }
-    } catch {
+    }
+  };
+  const watching = (async () => {
+    while (!stream.signal.aborted && typeof ctx.event?.subscribe === "function") {
+      try {
+        await watch();
+      } catch {
+      }
+      await pause(reopenIn, stream.signal);
+      reopenIn = Math.min(reopenIn * 2, REOPEN_LAST);
     }
   })();
 
