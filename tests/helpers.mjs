@@ -91,6 +91,7 @@ export function fakeContext(directory, { servers = {}, options = {} } = {}) {
   const waiting = [];
   const queued = [];
   let ended = false;
+  const streams = { opened: 0, refuse: 0, drop: () => {} };
   const registration = (name) => ({ dispose: async () => disposed.push(name) });
   const mcpEdits = [];
   const reloads = [];
@@ -147,21 +148,35 @@ export function fakeContext(directory, { servers = {}, options = {} } = {}) {
       },
     },
     event: {
-      subscribe: ({ types, signal } = {}) => ({
-        async *[Symbol.asyncIterator]() {
-          signal?.addEventListener("abort", () => {
-            ended = true;
-            waiting.splice(0).forEach((wake) => wake());
-          });
-          while (!ended) {
-            if (!queued.length) await new Promise((wake) => waiting.push(wake));
-            while (queued.length) {
-              const event = queued.shift();
-              if (!types || types.includes(event.type)) yield event;
+      subscribe: ({ types, signal } = {}) => {
+        streams.opened++;
+        if (streams.refuse > 0) {
+          streams.refuse--;
+          throw new Error("the event stream is not there");
+        }
+        let dropped = null;
+        streams.drop = (error = new Error("the event stream broke")) => {
+          dropped = { error };
+          waiting.splice(0).forEach((wake) => wake());
+        };
+        return {
+          async *[Symbol.asyncIterator]() {
+            signal?.addEventListener("abort", () => {
+              ended = true;
+              waiting.splice(0).forEach((wake) => wake());
+            });
+            while (!ended) {
+              if (!queued.length && !dropped) await new Promise((wake) => waiting.push(wake));
+              if (dropped?.error) throw dropped.error;
+              if (dropped) return;
+              while (queued.length) {
+                const event = queued.shift();
+                if (!types || types.includes(event.type)) yield event;
+              }
             }
-          }
-        },
-      }),
+          },
+        };
+      },
     },
   };
   return {
@@ -173,6 +188,7 @@ export function fakeContext(directory, { servers = {}, options = {} } = {}) {
     commands,
     synthetic,
     disposed,
+    streams,
     emit: async (event) => {
       queued.push(event);
       waiting.splice(0).forEach((wake) => wake());
