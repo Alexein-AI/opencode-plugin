@@ -231,6 +231,62 @@ describe("a session", () => {
   });
 });
 
+describe("when OpenCode's event stream ends", () => {
+  beforeEach(async () => {
+    api = await fakeApi();
+    world = scratch(api);
+    await load();
+  });
+
+  async function turn(said, reply) {
+    await oc.hooks["session.prompt"]({ sessionID: "s1", prompt: { text: said } });
+    await oc.emit({ type: "session.text.ended", data: { sessionID: "s1", text: reply } });
+    await oc.hooks["session.experimental.idle"]({ sessionID: "s1", background: [] });
+  }
+  const replies = () => world.state("s1").exchanges.map((exchange) => exchange.assistant);
+
+  it("opens it again, whether it broke or just finished, and goes on saving replies", async () => {
+    await turn("short one", "First reply.");
+    oc.streams.drop();
+    assert.ok(await until(() => oc.streams.opened === 2), "opened again after it broke");
+    await turn("short two", "Second reply.");
+    oc.streams.drop(null);
+    assert.ok(await until(() => oc.streams.opened === 3), "opened again after it finished");
+    await turn("short three", "Third reply.");
+    assert.deepEqual(replies(), ["First reply.", "Second reply.", "Third reply."]);
+  });
+
+  it("keeps trying while the stream is refused", async () => {
+    oc.streams.refuse = 2;
+    oc.streams.drop();
+    assert.ok(await until(() => oc.streams.opened === 4), "opened on the third try");
+    await turn("short", "Back.");
+    assert.deepEqual(replies(), ["Back."]);
+  });
+
+  it("still knows a subagent's session started after the stream came back", async () => {
+    oc.streams.drop();
+    assert.ok(await until(() => oc.streams.opened === 2));
+    await oc.emit({ type: "session.created", data: { sessionID: "child", parentID: "s1" } });
+    const before = api.requests.length;
+    await oc.hooks["session.prompt"]({ sessionID: "child", prompt: { text: QUESTION } });
+    assert.equal(api.requests.length, before);
+  });
+
+  it("opens nothing once the plugin is stopped, and stops at once while it waits to try again", async () => {
+    oc.streams.refuse = 9;
+    oc.streams.drop();
+    assert.ok(await until(() => oc.streams.opened >= 3));
+    const began = Date.now();
+    await cleanup();
+    cleanup = null;
+    assert.ok(Date.now() - began < 900, "it did not wait out the pause");
+    const opened = oc.streams.opened;
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    assert.equal(oc.streams.opened, opened);
+  });
+});
+
 describe("the check before asking", () => {
   it("sends a reply that asks what memory holds back once, as a synthetic message", async () => {
     api = await fakeApi({ "POST /v2/memory/search": [[200, { query: "q", memories: [], notes: [] }], [200, SEARCH]] });
