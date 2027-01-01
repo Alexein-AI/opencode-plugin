@@ -80,8 +80,8 @@ describe("what it adds", () => {
   it("adds the memory skill", () => {
     const skill = oc.skills.get("alexein-memory");
     assert.equal(skill.name, "alexein-memory");
-    assert.match(skill.description, /^How to use Alexein, this person's long-term memory/);
-    assert.ok(skill.content.startsWith("Alexein is this person's own memory"));
+    assert.match(skill.description, /^Alexein is this person's memory across every app they use/);
+    assert.ok(skill.content.startsWith("In every conversation about this person or their work, do two things:"));
     assert.ok(!skill.content.includes("name: alexein-memory"));
     assert.deepEqual(skillInfo(), skill);
   });
